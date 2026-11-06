@@ -1,6 +1,6 @@
 #pragma once
 // =====================================================================================================
-// FREAKOUT (Studio Wiga) - moteur de larsen « naturel »
+// FREAKOUT (NINE HANDS | DSP) - moteur de larsen « naturel »
 // Principe (aucun schema publie : pedale entierement numerique, reproduite d'apres le manuel et les tests) :
 //   1. detection de la hauteur (YIN sur un signal decime a ~12 kHz, de 30 Hz (7 cordes / basse) a 1,6 kHz) ;
 //   2. choix de l'harmonique qui « larsene » selon TYPE : SUB (octave en dessous), 1ST (unisson), 2ND, 3RD,

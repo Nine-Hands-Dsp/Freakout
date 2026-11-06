@@ -7,7 +7,7 @@
 #include "FreakoutDSP.h"
 
 //==============================================================================
-// FREAKOUT (Studio Wiga) - generateur de larsen naturel.
+// FREAKOUT (NINE HANDS | DSP) - generateur de larsen naturel.
 // Voir README.md et FreakoutDSP.h.
 //==============================================================================
 
