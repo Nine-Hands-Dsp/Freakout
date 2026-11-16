@@ -924,7 +924,7 @@ PopupMenu FreakoutAudioProcessorEditor::buildContextMenu (int learnIdx)
     addHeader (menu, lnf.f, icoPedal, lcd, "FreakOut", "Feedback  v" + String (JucePlugin_VersionString));
     PopupMenu factory;
     for (int i = 0; i < FreakoutAudioProcessor::getNumFactoryPresets(); ++i)
-        factory.addItem (100 + i, String (i + 1) + ". " + FreakoutAudioProcessor::getFactoryPreset (i).name, true, proc.currentPreset.load() == i);
+        NineHandsMenu::addItem (factory, 100 + i, String (i + 1) + ". " + FreakoutAudioProcessor::getFactoryPreset (i).name, NineHandsMenu::icoDot, true, proc.currentPreset.load() == i);
     menu.addSubMenu ("Factory presets", factory);
     PopupMenu load, save;
     for (int slot = 1; slot <= 9; ++slot)
@@ -938,22 +938,21 @@ PopupMenu FreakoutAudioProcessorEditor::buildContextMenu (int learnIdx)
     menu.addSeparator();
     PopupMenu sens;
     const int sNow = jlimit (0, 2, roundToInt (proc.raw ("sensitivity")));
-    const char* sensHelp[3] = { "Low (hot pickups, noisy room)", "Normal (default)", "High (low output, clean playing)" };
-    for (int i = 0; i < 3; ++i) sens.addItem (50 + i, sensHelp[i], true, sNow == i);
-    menu.addSubMenu ("Trigger sensitivity", sens);
+    const char* sensNames[3] = { "Low", "Normal (default)", "High" };
+    sens.addSectionHeader ("Trigger sensitivity");
+    for (int i = 0; i < 3; ++i) sens.addItem (50 + i, sensNames[i], true, sNow == i);
+    menu.addSubMenu ("Settings", sens);
     menu.addSeparator();
 
     PopupMenu midi;
     midi.addSectionHeader ("MIDI Learn");
     for (int i = 0; i < FreakoutAudioProcessor::numLearn; ++i)
-        midi.addItem (1000 + i, "Learn: " + String (FreakoutAudioProcessor::learnDef (i).name) + "  (" + ccText (i) + ")", true, lt == i);
+        NineHandsMenu::addItem (midi, 1000 + i, "Learn: " + String (FreakoutAudioProcessor::learnDef (i).name) + " (" + ccText (i) + ")", (i == 3 || i == 5) ? NineHandsMenu::icoSwitch : NineHandsMenu::icoMidi, true, lt == i);
     midi.addSeparator();
     midi.addItem (1200, "Cancel MIDI learn", lt >= 0);
     midi.addItem (1201, "Clear all MIDI assignments");
     midi.addSeparator();
     NineHandsWindow::addMidiFootswitchMode (midi, proc.raw ("midiFsMode") < 0.5f);
-    midi.addSeparator();
-    NineHandsWindow::addProgramChangeInfo (midi);
     menu.addSubMenu ("MIDI", midi);
     menu.addSeparator();
 
