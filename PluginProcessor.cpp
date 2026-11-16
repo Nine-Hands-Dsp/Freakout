@@ -41,7 +41,7 @@ const FreakoutAudioProcessor::LearnDef& FreakoutAudioProcessor::learnDef (int i)
         { "type",      "Type",       ccType,       learnSelector,   7 },   // 0..127 -> 7 positions
         { "momentary", "Momentary",  ccMomentary,  learnToggle,     2 },   // >= 64 : ON
         { "dry",       "Dry",        ccDry,        learnToggle,     2 },   // >= 64 : ON
-        { "active",    "Footswitch", ccFootswitch, learnFootswitch, 0 },
+        { "active",    "Bypass", ccFootswitch, learnFootswitch, 0 },
     };
     return defs[jlimit (0, numLearn - 1, i)];
 }
@@ -224,12 +224,6 @@ void FreakoutAudioProcessor::handleMidi (MidiBuffer& midi)
             }
             else known = false;
             if (known) { lastMidiCC = cc; ++midiCounter; }
-        }
-        else if (m.isProgramChange())
-        {
-            const int pc = m.getProgramChangeNumber();
-            if (pc < getNumFactoryPresets()) { pendingPreset = pc; triggerAsyncUpdate(); }
-            lastMidiCC = -2; ++midiCounter;
         }
     }
     midi.clear();
