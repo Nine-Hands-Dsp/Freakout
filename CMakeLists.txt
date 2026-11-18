@@ -40,7 +40,7 @@ juce_add_plugin(FreakOut
   FORMATS VST3
   VST3_CATEGORIES Fx Generator
   PRODUCT_NAME "FreakOut"
-  VERSION 1.4.0
+  VERSION ${PROJECT_VERSION}
   DESCRIPTION "Natural harmonic feedback generator - single pedal format"
   IS_SYNTH FALSE
   NEEDS_MIDI_INPUT TRUE
