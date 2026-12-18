@@ -1,0 +1,18 @@
+FreakOut v1.5.0 (NINE HANDS | DSP) - compilation locale
+========================================================
+
+Windows
+  1. Installer Visual Studio 2022 (charge de travail « Développement Desktop en C++ »), CMake (3.22 ou plus) et Git.
+  2. Double-cliquer COMPILER_WINDOWS.bat (le premier lancement télécharge JUCE 8.0.15, quelques minutes).
+     Avec une copie locale de JUCE déjà présente : COMPILER_WINDOWS.bat "C:\chemin\vers\JUCE"
+  3. Résultat : build\FreakOut_artefacts\Release\VST3\FreakOut.vst3
+     À copier dans C:\Program Files\Common Files\VST3, puis relancer l'analyse des plugins dans Reaper.
+
+macOS
+  ./COMPILER_MAC.sh  (Xcode + CMake + Git) -> build/FreakOut_artefacts/Release/VST3/FreakOut.vst3
+  À copier dans ~/Library/Audio/Plug-Ins/VST3.
+
+Le dossier contient toutes les sources : code JUCE (PluginProcessor, PluginEditor, FreakoutDSP…),
+images déjà générées (background.png, glow_strip.png, led_on.png, toggle_strip.png, fs_down.png), logo,
+polices (assets/fonts), scripts Python des visuels et de la notice (tools/), notice PDF (docs/).
+Les images n'ont pas besoin d'être régénérées pour compiler.
