@@ -6,7 +6,7 @@ if(APPLE)
   set(CMAKE_OSX_DEPLOYMENT_TARGET "10.13" CACHE STRING "" FORCE)
 endif()
 
-project(FreakOut VERSION 1.5.1)
+project(FreakOut VERSION 1.5.2)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -33,7 +33,7 @@ juce_add_binary_data(FreakOutAssets SOURCES
 set_target_properties(FreakOutAssets PROPERTIES POSITION_INDEPENDENT_CODE TRUE)
 
 juce_add_plugin(FreakOut
-  COMPANY_NAME "NINE HANDS | DSP"
+  COMPANY_NAME "Nine Hands DSP"
   PLUGIN_MANUFACTURER_CODE Wiga
   PLUGIN_CODE WgFo
   BUNDLE_ID com.studiowiga.freakout
