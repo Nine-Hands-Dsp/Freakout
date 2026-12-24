@@ -18,8 +18,8 @@ namespace
     const Colour lcd (0xffe9b48f), presetInk (0xffd6d6d4);           // ecran : ambre, barre de presets
     const Colour pointerCream (0xffe8e1d4);                          // repere creme des potards (comme la photo)
 
-    const char* const valueIds[] = { "gain", "onset", "type", "momentary", "dry", "active", "sensitivity" };
-    constexpr int numValueIds = 7;
+    const char* const valueIds[] = { "gain", "onset", "type", "momentary", "dry", "active", "sensitivity", "proximity" };
+    constexpr int numValueIds = 8;
 
     // repere creme sur le dessus d'un potard (vue de dessus) : de f0 a f1 du rayon, bouts arrondis ;
     // lumiere en haut a gauche : fine ombre vers le bas a droite, peinture un peu plus claire tournee vers la lumiere
@@ -480,6 +480,7 @@ String FreakoutAudioProcessorEditor::buildStatusLine() const
         case 3: return v > 0.5f ? "MOMENTARY  ON" : "MOMENTARY  OFF";
         case 4: return v > 0.5f ? "DRY  ON" : "DRY  OFF";
         case 5: return v > 0.5f ? "EFFECT  ON" : "BYPASS";
+        case 7: return "AMP PROXIMITY  " + String (roundToInt (v * 100.0f)) + " %";
         default: return "SENSITIVITY  " + FreakoutAudioProcessor::sensNames()[jlimit (0, 2, roundToInt (v))].toUpperCase();
     }
 }
@@ -490,7 +491,8 @@ String FreakoutAudioProcessorEditor::buildInfoLine() const
     const auto type = FreakoutAudioProcessor::typeNames()[jlimit (0, 6, roundToInt (proc.raw ("type")))];
     if (proc.raw ("active") < 0.5f) return proc.raw ("momentary") > 0.5f ? "HOLD THE FOOTSWITCH" : "BYPASS";
     const float hz = proc.fbHz.load();
-    if (proc.meter.load() < 0.03f || hz <= 0.0f) return "TYPE  " + type;
+    // entre deux notes, la derniere hauteur reste affichee un instant (pas d'aller-retour a chaque note en jeu rapide)
+    if (Time::getMillisecondCounterHiRes() > fbShownUntil || hz <= 0.0f) return "TYPE  " + type;
     const int h = proc.fbHarmonic.load();
     const String hs = h < 0 ? String ("SUB") : ("H" + String (h));
     return hs + "   " + String (roundToInt (hz)) + " Hz   " + noteName (hz);
@@ -570,10 +572,8 @@ void FreakoutAudioProcessorEditor::timerCallback()
     if (mc != lastMidiCount) { lastMidiCount = mc; midiFlash = 8; }
     if (midiFlash > 0) --midiFlash;
 
-    const float target = now < statusUntil ? 1.0f : 0.0f;
-    statusAlpha += (target - statusAlpha) * (target > statusAlpha ? 0.45f : 0.12f);
-    if (statusAlpha < 0.005f) statusAlpha = 0.0f;
-    if (statusAlpha > 0.995f) statusAlpha = 1.0f;
+    statusAlpha = now < statusUntil ? 1.0f : 0.0f;          // anti-scintillement : jamais deux textes superposes, aucun fondu croise
+    if (proc.meter.load() >= 0.03f) fbShownUntil = now + 700.0;
 
     // echelle de LED : LED centrale = effet actif, puis paires de l'interieur vers l'exterieur selon la montee du larsen
     const bool on = proc.raw ("active") > 0.5f;
@@ -608,9 +608,9 @@ void FreakoutAudioProcessorEditor::timerCallback()
         drawnStatus = statusAlpha;
         askRepaint (scaled (statusRect.expanded (4.0f)));
     }
-    if (pl != lastPreset || hoverZone != drawnHover || midiFlash > 0)
+    if (pl != lastPreset || hoverZone != drawnHover || (midiFlash > 0) != drawnFlash)
     {
-        lastPreset = pl; drawnHover = hoverZone;
+        lastPreset = pl; drawnHover = hoverZone; drawnFlash = midiFlash > 0;
         askRepaint (scaled (presetRect.expanded (3.0f)));
     }
 }
@@ -941,6 +941,14 @@ PopupMenu FreakoutAudioProcessorEditor::buildContextMenu (int learnIdx)
     const char* sensNames[3] = { "Low", "Normal (default)", "High" };
     sens.addSectionHeader ("Trigger sensitivity");
     for (int i = 0; i < 3; ++i) sens.addItem (50 + i, sensNames[i], true, sNow == i);
+    // distance guitare / ampli : pedale d'expression (MIDI Learn) ou valeur fixe
+    sens.addSeparator();
+    sens.addSectionHeader ("Amp proximity");
+    const float prox = proc.raw ("proximity");
+    const char* proxNames[4] = { "100 %  close to the amp (default)", "75 %", "50 %", "25 %  too far, feedback dies" };
+    for (int i = 0; i < 4; ++i) sens.addItem (62 + i, proxNames[i], true, std::abs (prox - (1.0f - 0.25f * (float) i)) < 0.005f);
+    sens.addItem (1006, "MIDI Learn: Amp proximity (" + ccText (6) + ")", true, lt == 6);
+    sens.addItem (60, "Invert proximity pedal", true, proc.proxInvert.load());
     menu.addSubMenu ("Settings", sens);
     menu.addSeparator();
 
@@ -986,6 +994,8 @@ void FreakoutAudioProcessorEditor::showContextMenu (int learnIdx)
             if (false) {}
             else if (r == NineHandsWindow::idLatch)     pr.setParamValue ("midiFsMode", 0.0f);
             else if (r == NineHandsWindow::idMomentary) pr.setParamValue ("midiFsMode", 1.0f);
+            else if (r == 60) { pr.proxInvert = ! pr.proxInvert.load(); pr.updateHostDisplay (AudioProcessorListener::ChangeDetails().withNonParameterStateChanged (true)); }
+            else if (r >= 62 && r <= 65) pr.setParamValue ("proximity", 1.0f - 0.25f * (float) (r - 62));
             else if (r >= 50 && r <= 52) pr.setParamValue ("sensitivity", (float) (r - 50));
             else if (r >= 100 && r < 200) pr.applyFactoryPreset (r - 100);
             else if (r > 200 && r < 300)  pr.loadUserPreset (r - 200);

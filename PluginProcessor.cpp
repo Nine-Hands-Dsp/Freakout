@@ -42,6 +42,7 @@ const FreakoutAudioProcessor::LearnDef& FreakoutAudioProcessor::learnDef (int i)
         { "momentary", "Momentary",  ccMomentary,  learnToggle,     2 },   // >= 64 : ON
         { "dry",       "Dry",        ccDry,        learnToggle,     2 },   // >= 64 : ON
         { "active",    "Bypass", ccFootswitch, learnFootswitch, 0 },
+        { "proximity", "Amp proximity", -1,    learnContinuous, 0 },   // pedale d'expression : s'approcher / s'eloigner de l'ampli
     };
     return defs[jlimit (0, numLearn - 1, i)];
 }
@@ -59,7 +60,7 @@ FreakoutAudioProcessor::FreakoutAudioProcessor()
       apvts (*this, nullptr, "FREAKOUT", createLayout())
 {
     for (int i = 0; i < numRaw; ++i) rawPtr[i] = apvts.getRawParameterValue (rawIds[i]);
-    for (int i = 0; i < numQueued; ++i) { pendingValue[i] = 0.0f; pendingSet[i] = false; }
+    for (int i = 0; i < numQueued; ++i) { pendingValue[i] = 0.0f; pendingSeq[i] = 0; handledSeq[i] = 0; }
     clearMidiMap();                              // aucun CC assigne par defaut
     startTimerHz (60);
 }
@@ -84,6 +85,9 @@ AudioProcessorValueTreeState::ParameterLayout FreakoutAudioProcessor::createLayo
     p.push_back (std::make_unique<AudioParameterChoice> (ParameterID { "sensitivity", 1 }, "Trigger Sensitivity", sensNames(), 1));
     p.push_back (std::make_unique<AudioParameterChoice> (ParameterID { "midiFsMode", 1 }, "MIDI Footswitch Mode",
                                                          StringArray { "Latching (127 / 0)", "Toggle each press" }, 0));
+    // 100 % = tout pres de l'ampli (reglages des potards) ; en reculant, le larsen monte moins vite, change d'harmonique puis s'eteint
+    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "proximity", 1 }, "Amp Proximity", NormalisableRange<float> (0.0f, 1.0f, 0.001f), 1.0f,
+        AudioParameterFloatAttributes().withStringFromValueFunction ([] (float v, int) { return String (roundToInt (v * 100.0f)) + " %"; })));
     return { p.begin(), p.end() };
 }
 
@@ -108,22 +112,26 @@ void FreakoutAudioProcessor::setParamValue (const String& id, float plain)
 // un timer du thread de messages la transmet au DAW et a la fenetre.
 const char* FreakoutAudioProcessor::queuedId (int i)
 {
-    static const char* ids[numQueued] = { "gain", "onset", "type", "momentary", "dry", "active" };
+    static const char* ids[numQueued] = { "gain", "onset", "type", "momentary", "dry", "active", "proximity" };
     return ids[jlimit (0, numQueued - 1, i)];
 }
 
 void FreakoutAudioProcessor::setParamFromAudio (int qi, float plain)
 {
     pendingValue[qi].store (plain, std::memory_order_relaxed);
-    pendingSet[qi].store (true, std::memory_order_release);
+    pendingSeq[qi].fetch_add (1, std::memory_order_release);
 }
 
 void FreakoutAudioProcessor::timerCallback()
 {
     for (int i = 0; i < numQueued; ++i)
-        if (pendingSet[i].exchange (false, std::memory_order_acquire))
-            if (auto* prm = apvts.getParameter (queuedId (i)))
-                prm->setValueNotifyingHost (prm->convertTo0to1 (pendingValue[i].load (std::memory_order_relaxed)));
+    {
+        const auto seq = pendingSeq[i].load (std::memory_order_acquire);
+        if (seq == handledSeq[i].load (std::memory_order_relaxed)) continue;
+        if (auto* prm = apvts.getParameter (queuedId (i)))
+            prm->setValueNotifyingHost (prm->convertTo0to1 (pendingValue[i].load (std::memory_order_relaxed)));
+        handledSeq[i].store (seq, std::memory_order_release);      // le son lit le parametre seulement une fois celui-ci a jour (aucun retour en arriere)
+    }
 }
 
 //==============================================================================
@@ -148,30 +156,29 @@ float FreakoutAudioProcessor::mapCC (int k, float raw01)
     return jlimit (0.0f, 1.0f, (v - dz) / (1.0f - 2.0f * dz));
 }
 
-void FreakoutAudioProcessor::handleMidi (MidiBuffer& midi)
+void FreakoutAudioProcessor::handleMidiMessage (const MidiMessage& m, juce::int64 when)
 {
     const bool latching = rawAt (rMidiFs) < 0.5f;
-    for (const auto meta : midi)
+    if (! m.isController()) return;
     {
-        const auto m = meta.getMessage();
-        const juce::int64 when = sampleClock + meta.samplePosition;
-        if (m.isController())
         {
             const int cc = m.getControllerNumber(), v = m.getControllerValue();
             bool known = true;
             auto knobFromCC = [&] (int k, float raw01)
             {
                 auto& r = ramps[k];
-                const float target = mapCC (k, raw01) * 10.0f;
-                if (! r.active) r.value = rawAt (k == 0 ? rGain : rOnset);
+                float pos = mapCC (k, raw01);
+                if (k == 2 && proxInvert.load (std::memory_order_relaxed)) pos = 1.0f - pos;
+                const float target = pos * knobMax[k];
+                if (! r.active) r.value = valueRt (knobLearn[k], knobRaw[k]);
                 const double interval = (double) (when - r.lastTime);
                 r.left = (int) jlimit (0.002 * sr, 0.040 * sr, interval);
                 r.lastTime = when;
                 r.target = target;
                 r.step = (r.target - r.value) / (float) r.left;
                 r.active = true;
-                setParamFromAudio (k, target);
-                currentPreset = -1;
+                setParamFromAudio (knobLearn[k], target);
+                if (k < 2) currentPreset = -1;
             };
 
             // MIDI Learn : le premier CC recu est affecte a la commande visee (il n'agit pas sur le son)
@@ -181,12 +188,12 @@ void FreakoutAudioProcessor::handleMidi (MidiBuffer& midi)
                 for (int j = 0; j < numLearn; ++j)
                     if (j != lt && ccMap[j].load() == cc) ccMap[j].store (-1);   // numero deja pris : l'autre commande est desassignee
                 ccMap[lt].store (cc);
-                if (lt < numKnobs) ramps[lt].msb = -1;
+                if (const int k = knobOfLearn (lt); k >= 0) { ramps[k].msb = -1; ramps[k].lo = 1.0f; ramps[k].hi = 0.0f; }   // nouvelle pedale : course a reapprendre
                 if (lt == 5) prevFsCC = v;
                 lastLearned.store (lt);
                 learnTarget.store (-1);
                 lastMidiCC = cc; ++midiCounter;
-                continue;
+                return;
             }
 
             int ctl = -1;
@@ -196,14 +203,14 @@ void FreakoutAudioProcessor::handleMidi (MidiBuffer& midi)
             if (ctl < 0)
                 for (int k = 0; k < numKnobs; ++k)
                 {
-                    const int msbCC = ccMap[k].load (std::memory_order_relaxed);
+                    const int msbCC = ccMap[knobLearn[k]].load (std::memory_order_relaxed);
                     if (msbCC >= 0 && msbCC < 32 && cc == msbCC + 32) { lsbOf = k; break; }
                 }
 
-            if (ctl >= 0 && ctl < numKnobs)
+            if (const int k = knobOfLearn (ctl); k >= 0)
             {
-                ramps[ctl].msb = v;
-                knobFromCC (ctl, (float) v / 127.0f);
+                ramps[k].msb = v;
+                knobFromCC (k, (float) v / 127.0f);
             }
             else if (lsbOf >= 0)
             {
@@ -216,8 +223,8 @@ void FreakoutAudioProcessor::handleMidi (MidiBuffer& midi)
             else if (ctl == 5)
             {
                 // MOMENTARY ON : actif tant que le footswitch MIDI est enfonce ; sinon a accrochage ou bascule
-                const float cur = pendingSet[5].load() ? pendingValue[5].load() : rawAt (rActive);
-                const bool mom = (pendingSet[3].load() ? pendingValue[3].load() : rawAt (rMomentary)) > 0.5f;
+                const float cur = valueRt (5, rActive);
+                const bool mom = valueRt (3, rMomentary) > 0.5f;
                 if (mom || latching)                setParamFromAudio (5, v >= 64 ? 1.0f : 0.0f);
                 else if (v >= 64 && prevFsCC < 64)  setParamFromAudio (5, cur > 0.5f ? 0.0f : 1.0f);
                 prevFsCC = v;
@@ -226,7 +233,6 @@ void FreakoutAudioProcessor::handleMidi (MidiBuffer& midi)
             if (known) { lastMidiCC = cc; ++midiCounter; }
         }
     }
-    midi.clear();
 }
 
 void FreakoutAudioProcessor::handleAsyncUpdate()
@@ -240,41 +246,62 @@ void FreakoutAudioProcessor::processBlock (AudioBuffer<float>& buffer, MidiBuffe
 {
     ScopedNoDenormals noDenormals;
     const int n = buffer.getNumSamples();
-    handleMidi (midi);
-    if (n == 0) return;
     for (int c = getTotalNumInputChannels(); c < getTotalNumOutputChannels(); ++c)
         buffer.clear (c, 0, n);
 
-    float knobs[numKnobs];
-    for (int k = 0; k < numKnobs; ++k)
+    // le bloc est coupe a chaque message MIDI : footswitch et pedale agissent a l'echantillon pres
+    int pos = 0;
+    for (const auto meta : midi)
     {
-        auto& r = ramps[k];
-        if (r.active)
-        {
-            const int adv = jmin (r.left, n);
-            r.value += r.step * (float) adv;
-            r.left -= adv;
-            if (r.left <= 0) { r.value = r.target; r.active = false; }
-            knobs[k] = r.value;
-        }
-        else knobs[k] = rawAt (k == 0 ? rGain : rOnset);
+        const int at = jlimit (pos, n, meta.samplePosition);
+        render (buffer, pos, at - pos);
+        pos = at;
+        handleMidiMessage (meta.getMessage(), sampleClock + at);
     }
-    freakout::Params p;
-    p.gain  = knobs[0] / 10.0f;
-    p.onset = knobs[1] / 10.0f;
-    p.type  = jlimit (0, 6, roundToInt (rawAt (rType)));
-    p.dry   = rawAt (rDry) > 0.5f;
-    p.active = rawAt (rActive) > 0.5f;
-    p.sensitivity = jlimit (0, 2, roundToInt (rawAt (rSens)));
-
-    const int nCh = jmin (2, buffer.getNumChannels());
-    float* io[2] = { buffer.getWritePointer (0), nCh > 1 ? buffer.getWritePointer (1) : nullptr };
-    engine.process (io, nCh, n, p);
+    render (buffer, pos, n - pos);
+    midi.clear();
+    if (n == 0) return;
 
     meter = engine.meter.load (std::memory_order_relaxed);
     fbHz = engine.shownHz.load (std::memory_order_relaxed);
     fbHarmonic = engine.shownHarmonic.load (std::memory_order_relaxed);
     sampleClock += n;
+}
+
+void FreakoutAudioProcessor::render (AudioBuffer<float>& buffer, int start, int num)
+{
+    while (num > 0)
+    {
+        const int n = jmin (num, 256);                                   // rampes de la pedale d'expression finement suivies
+        float knobs[numKnobs];
+        for (int k = 0; k < numKnobs; ++k)
+        {
+            auto& r = ramps[k];
+            if (r.active)
+            {
+                const int adv = jmin (r.left, n);
+                r.value += r.step * (float) adv;
+                r.left -= adv;
+                if (r.left <= 0) { r.value = r.target; r.active = false; }
+                knobs[k] = r.value;
+            }
+            else knobs[k] = valueRt (knobLearn[k], knobRaw[k]);
+        }
+        freakout::Params p;
+        p.gain      = knobs[0] / 10.0f;
+        p.onset     = knobs[1] / 10.0f;
+        p.proximity = knobs[2];
+        p.type      = jlimit (0, 6, roundToInt (valueRt (2, rType)));
+        p.momentary = valueRt (3, rMomentary) > 0.5f;
+        p.dry       = valueRt (4, rDry) > 0.5f;
+        p.active    = valueRt (5, rActive) > 0.5f;
+        p.sensitivity = jlimit (0, 2, roundToInt (rawAt (rSens)));
+
+        const int nCh = jmin (2, buffer.getNumChannels());
+        float* io[2] = { buffer.getWritePointer (0, start), nCh > 1 ? buffer.getWritePointer (1, start) : nullptr };
+        engine.process (io, nCh, n, p);
+        start += n; num -= n;
+    }
 }
 
 //==============================================================================
@@ -357,6 +384,7 @@ void FreakoutAudioProcessor::getStateInformation (MemoryBlock& dest)
     auto state = apvts.copyState();
     state.setProperty ("currentPreset", currentPreset.load(), nullptr);
     state.setProperty ("uiSize", uiSizeIdx.load(), nullptr);
+    state.setProperty ("proxInvert", proxInvert.load(), nullptr);
     for (int i = 0; i < numLearn; ++i)
         state.setProperty (String ("cc_") + learnDef (i).id, ccMap[i].load(), nullptr);
     if (auto xml = state.createXml()) copyXmlToBinary (*xml, dest);
@@ -371,6 +399,7 @@ void FreakoutAudioProcessor::setStateInformation (const void* data, int size)
             currentPreset = (int) state.getProperty ("currentPreset", 0);
             uiSizeIdx = jlimit (-1, 2, (int) state.getProperty ("uiSize", -1));
             uiSizeIdx = -1;   // NINEHANDS_SIZE_SESSION : la fenetre rouvre a la taille par defaut du plugin (taille de l'instance gardee pendant la session seulement)
+            proxInvert = (bool) state.getProperty ("proxInvert", false);
             // assignations MIDI Learn (-1 = non assigne ; projet sans ces proprietes : rien d'assigne)
             // ancien projet dont la table est exactement l'ancienne table d'usine (CC 20 a 25) : jamais modifiee -> videe
             int loaded[numLearn];
@@ -378,7 +407,7 @@ void FreakoutAudioProcessor::setStateInformation (const void* data, int size)
             for (int i = 0; i < numLearn; ++i)
             {
                 loaded[i] = jlimit (-1, 127, (int) state.getProperty (String ("cc_") + learnDef (i).id, -1));
-                factory = factory && loaded[i] == learnDef (i).legacyCC;
+                if (learnDef (i).legacyCC >= 0) factory = factory && loaded[i] == learnDef (i).legacyCC;
             }
             for (int i = 0; i < numLearn; ++i) ccMap[i].store (factory ? -1 : loaded[i]);
             apvts.replaceState (state);

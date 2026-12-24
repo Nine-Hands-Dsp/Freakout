@@ -2,15 +2,19 @@
 // =====================================================================================================
 // FREAKOUT (NINE HANDS | DSP) - moteur de larsen « naturel »
 // Principe (aucun schema publie : pedale entierement numerique, reproduite d'apres le manuel et les tests) :
-//   1. detection de la hauteur (YIN sur un signal decime a ~12 kHz, de 30 Hz (7 cordes / basse) a 1,6 kHz) ;
-//   2. choix de l'harmonique qui « larsene » selon TYPE : SUB (octave en dessous), 1ST (unisson), 2ND, 3RD,
-//      5TH (5 x la frequence de la note), NAT LOW / NAT HI (choix « naturel » parmi les partiels presents,
-//      selon l'attaque, le micro et la tonalite, avec bascules d'un partiel a l'autre comme un vrai larsen) ;
+//   1. NoteTracker.h trouve chaque note des son attaque (~20 ms dans les mediums), de 25 Hz a 1,6 kHz, accords compris
+//      (comme la pedale, c'est alors la note la plus grave qui larsene) ;
+//   2. choix de l'harmonique selon TYPE : SUB (octave en dessous), 1ST (unisson), 2ND, 3RD, 5TH (5 x la frequence),
+//      NAT LOW / NAT HI (partiel « gagnant » selon l'attaque, le micro, la tonalite et la distance a l'ampli ; il redescend
+//      quand la note vieillit) ;
 //   3. un oscillateur verrouille en phase (PLL sur le signal analytique du partiel isole) reprend exactement le
 //      partiel de la corde (vibrato, tire, inharmonicite) puis le fait « gonfler » de facon exponentielle
 //      (croissance lineaire en dB, saturation douce en haut) : c'est le partiel qui se met a larsener ;
-//   4. ONSET = temps pour atteindre la pleine intensite, GAIN = niveau du larsen (relatif a l'attaque de la note) ;
-//   5. le larsen tient tant que la corde vibre ; corde etouffee ou nouvelle attaque -> il retombe et se reconstruit.
+//   4. ONSET = temps pour atteindre la pleine intensite, GAIN = niveau du larsen (relatif a l'attaque de la note),
+//      PROXIMITY = distance guitare / ampli : gain de la boucle, donc vitesse de montee, intensite et harmonique ;
+//      trop loin, le gain de boucle passe sous 1 et le larsen s'eteint, comme devant un vrai ampli ;
+//   5. le larsen tient tant que la corde vibre ; corde etouffee ou nouvelle note -> il retombe et se reconstruit ;
+//      un bruit de main ou de frette ne le coupe pas.
 // Aucune allocation, aucun verrou dans process() ; tout est dimensionne dans prepare().
 // =====================================================================================================
 #include <cmath>
@@ -19,6 +23,7 @@
 #include <vector>
 #include <algorithm>
 #include <atomic>
+#include "NoteTracker.h"
 
 namespace freakout
 {
@@ -49,6 +54,8 @@ struct Params
     bool  dry   = true;     // DRY : la guitare reste ; OFF : larsen seul (effet)
     bool  active = true;    // effet enclenche (footswitch)
     int   sensitivity = 1;  // 0 = basse, 1 = normale, 2 = haute (seuil de declenchement)
+    float proximity = 1.0f; // 1 = tout pres de l'ampli (reglages des potards), 0 = loin : le larsen s'eteint
+    bool  momentary = false;// MOMENTARY ON + DRY OFF : le signal sec ne passe jamais, meme footswitch relache (manuel)
 };
 
 //------------------------------------------------------------------------------------------------------
@@ -153,130 +160,28 @@ struct SmoothNoise
 };
 
 //------------------------------------------------------------------------------------------------------
-// Detection de hauteur YIN (signal decime)
+// Partiels de la corde (modes naturels) : anneau a ~24 kHz, Goertzel fenetre de Hann sur ~43 ms, jusqu'a 8 kHz
 //------------------------------------------------------------------------------------------------------
-class PitchTracker
+struct PartialMeter
 {
-public:
-    void prepare (double fs)
+    static constexpr int ringSize = 2048, N = 1024;
+    void prepare (float fs_)
     {
-        decim = std::max (1, (int) std::floor (fs / 11000.0));
-        fsd = (float) fs / (float) decim;
-        aa1.lowpass ((float) fs, std::min (3200.0f, fsd * 0.42f), 0.54f);
-        aa2.lowpass ((float) fs, std::min (3200.0f, fsd * 0.42f), 1.31f);
-        hp.highpass ((float) fs, 24.0f, 0.707f);
-        tauMax = (int) std::ceil (fsd / fMin) + 2;
-        tauMin = std::max (2, (int) std::floor (fsd / fMax));
-        win = tauMax;
-        bufSize = 1; while (bufSize < 4 * (tauMax + win)) bufSize <<= 1;
-        buf.assign ((size_t) bufSize, 0.0f);
-        lin.assign ((size_t) (tauMax + win + 4), 0.0f);
-        d.assign ((size_t) (tauMax + 2), 0.0f);
-        hop = std::max (16, (int) std::round (fsd * 0.0045f));
+        decim = std::max (1, (int) std::floor (fs_ / 22000.0f)); fsd = fs_ / (float) decim;
+        aa1.lowpass (fs_, std::min (9000.0f, fsd * 0.42f), 0.54f); aa2.lowpass (fs_, std::min (9000.0f, fsd * 0.42f), 1.31f);
+        for (int i = 0; i < N; ++i) hann[i] = 0.5f - 0.5f * std::cos (twoPi * (float) i / (float) (N - 1));
         reset();
     }
-    void reset()
+    void reset() { aa1.reset(); aa2.reset(); std::memset (ring, 0, sizeof (ring)); pos = cnt = 0; }
+    void push (float x) { const float y = aa2.process (aa1.process (x)); if (++cnt >= decim) { cnt = 0; ring[pos] = y; pos = (pos + 1) & (ringSize - 1); } }
+    float amp (float hz) const
     {
-        std::fill (buf.begin(), buf.end(), 0.0f);
-        aa1.reset(); aa2.reset(); hp.reset();
-        writePos = 0; phaseCount = 0; sinceHop = 0;
-        f0 = 0; aperiodicity = 1; voiced = false; newFrame = false;
+        if (hz <= 0.0f || hz >= fsd * 0.42f) return 0.0f;
+        const float w = twoPi * hz / fsd, c = 2.0f * std::cos (w); float s1 = 0, s2 = 0;
+        for (int i = 0; i < N; ++i) { const float s0 = ring[(pos - N + i) & (ringSize - 1)] * hann[i] + c * s1 - s2; s2 = s1; s1 = s0; }
+        return 4.0f * std::sqrt (std::max (0.0f, s1 * s1 + s2 * s2 - c * s1 * s2)) / (float) N;
     }
-
-    // renvoie true quand une nouvelle analyse est disponible
-    bool push (float x, bool analyse)
-    {
-        const float y = aa2.process (aa1.process (hp.process (x)));
-        if (++phaseCount < decim) return false;
-        phaseCount = 0;
-        buf[(size_t) (writePos++ & (bufSize - 1))] = y;
-        if (++sinceHop < hop) return false;
-        sinceHop = 0;
-        if (! analyse) { voiced = false; return false; }
-        run();
-        return true;
-    }
-
-    // energie d'un partiel (Goertzel fenetre de Hann) sur les N derniers echantillons decimes
-    float partialAmp (float hz, int N) const
-    {
-        if (hz <= 0.0f || hz >= fsd * 0.48f) return 0.0f;
-        N = std::min (N, bufSize / 2);
-        const float w = twoPi * hz / fsd, c = 2.0f * std::cos (w);
-        float s1 = 0, s2 = 0;
-        const int start = writePos - N;
-        for (int n = 0; n < N; ++n)
-        {
-            const float win_ = 0.5f - 0.5f * std::cos (twoPi * (float) n / (float) (N - 1));
-            const float s0 = buf[(size_t) ((start + n) & (bufSize - 1))] * win_ + c * s1 - s2;
-            s2 = s1; s1 = s0;
-        }
-        const float re = s1 - s2 * std::cos (w), im = s2 * std::sin (w);
-        return 4.0f * std::sqrt (re * re + im * im) / (float) N;      // ~ amplitude du partiel
-    }
-
-    float fsd = 12000.0f;
-    float f0 = 0.0f, aperiodicity = 1.0f;
-    bool voiced = false, newFrame = false;
-    static constexpr float fMin = 30.0f, fMax = 1600.0f;
-
-private:
-    void run()
-    {
-        const int need = tauMax + win;
-        const int start = writePos - need;
-        for (int i = 0; i < need; ++i) lin[(size_t) i] = buf[(size_t) ((start + i) & (bufSize - 1))];
-
-        // fonction de difference (fenetre fixe = periode la plus longue : notes tres graves comprises)
-        // fenetre ancree sur les echantillons les plus recents (reaction rapide aux nouvelles notes)
-        const float* a = lin.data() + (need - win);
-        d[0] = 0.0f;
-        for (int tau = 1; tau <= tauMax; ++tau)
-        {
-            float s = 0.0f;
-            const float* b = a - tau;
-            for (int j = 0; j < win; ++j) { const float df = a[j] - b[j]; s += df * df; }
-            d[(size_t) tau] = s;
-        }
-        // difference normalisee cumulee
-        float run_ = 0.0f;
-        d[0] = 1.0f;
-        for (int tau = 1; tau <= tauMax; ++tau)
-        {
-            run_ += d[(size_t) tau];
-            d[(size_t) tau] = run_ > 0.0f ? d[(size_t) tau] * (float) tau / run_ : 1.0f;
-        }
-        // premier creux sous le seuil (evite les erreurs d'octave vers le grave), sinon minimum global
-        int best = -1;
-        constexpr float thr = 0.14f;
-        for (int tau = tauMin; tau < tauMax; ++tau)
-            if (d[(size_t) tau] < thr)
-            {
-                while (tau + 1 < tauMax && d[(size_t) tau + 1] < d[(size_t) tau]) ++tau;
-                best = tau; break;
-            }
-        if (best < 0)
-        {
-            float m = 2.0f;
-            for (int tau = tauMin; tau < tauMax; ++tau)
-                if (d[(size_t) tau] < m) { m = d[(size_t) tau]; best = tau; }
-        }
-        if (best <= tauMin || best >= tauMax - 1) { voiced = false; aperiodicity = 1.0f; return; }
-        // interpolation parabolique
-        const float y0 = d[(size_t) best - 1], y1 = d[(size_t) best], y2 = d[(size_t) best + 1];
-        const float den = y0 - 2.0f * y1 + y2;
-        const float off = std::abs (den) > 1.0e-9f ? 0.5f * (y0 - y2) / den : 0.0f;
-        const float t = (float) best + std::clamp (off, -0.5f, 0.5f);
-        aperiodicity = y1;
-        voiced = y1 < 0.32f;
-        if (voiced) f0 = fsd / t;
-        newFrame = true;
-    }
-
-    Biquad aa1, aa2, hp;
-    int decim = 4, phaseCount = 0, writePos = 0, bufSize = 4096, sinceHop = 0, hop = 54;
-    int tauMax = 400, tauMin = 7, win = 400;
-    std::vector<float> buf, lin, d;
+    Biquad aa1, aa2; float ring[ringSize] {}, hann[N] {}, fsd = 24000.0f; int pos = 0, cnt = 0, decim = 2;
 };
 
 //------------------------------------------------------------------------------------------------------
@@ -302,14 +207,17 @@ struct Voice
     Hilbert hil;
     SmoothNoise flutter, drift;
 
-    void start (float hz, float r, int h, float startDb, float rate, uint32_t seed)
+    void start (float hz, float r, int h, float startDb, float rate, uint32_t seed, bool chord)
     {
         lockHz = hz; ratio = r; harmonic = h;
         stage = bloom; levelDb = startDb; rateDb = rate;
         relGain = 1.0f; integ = 0.0f;
         wNom = wTarget = twoPi * lockHz / fs;
         glideCoef = 1.0f - std::exp (-1.0f / (0.022f * fs));
-        bandQ = std::clamp (lockHz / 6.0f, 2.0f, 24.0f);
+        // largeur du filtre : large sur une note seule (vibrato et tires suivis sans retard), etroite dans un accord (partiels voisins)
+        const float spacing = lockHz / (float) std::max (1, h);
+        bandQ = std::clamp (lockHz / (chord ? 7.0f : std::clamp (0.24f * spacing, 9.0f, 45.0f)), 1.6f, 40.0f);
+        pllW = twoPi * (chord ? 10.0f : 20.0f) / fs;
         bp.reset(); hil.reset(); bp.set (fs, lockHz, bandQ);
         psi = Hilbert::phaseI (wNom);
         mag = 0.0f; ctrl = 0;
@@ -337,6 +245,7 @@ struct Voice
     // x : guitare (mono, filtree) ; target : amplitude du larsen a pleine intensite ; floorAmp : bruit de fond
     float process (float x, float target, float floorAmp, bool natural)
     {
+        amp = 0.0f;
         if (stage == idle) return 0.0f;
 
         if (std::abs (wNom - wTarget) > 0.0f)
@@ -366,9 +275,9 @@ struct Voice
         ++age;
         if (! primed && conf > 0.4f && fadeIn <= 0.0f) { theta = thetaB; phi = theta * ratio; primed = true; }
 
-        // PLL du 2e ordre (bande ~12 Hz) ; en roue libre quand le partiel disparait
+        // PLL du 2e ordre (bande 20 Hz, 10 Hz dans un accord) ; en roue libre quand le partiel disparait
         const float e = wrapPi (thetaB - theta);
-        const float kp = 2.0f * 0.8f * twoPi * 12.0f / fs, ki = (twoPi * 12.0f / fs) * (twoPi * 12.0f / fs);
+        const float kp = 1.6f * pllW, ki = pllW * pllW;
         integ += ki * e * conf;
         const float lim = wNom * 0.06f;
         integ = std::clamp (integ, -lim, lim);
@@ -381,7 +290,7 @@ struct Voice
         // floraison : croissance exponentielle (lineaire en dB) jusqu'a +6 dB virtuels, saturation douce
         if (stage == bloom)
         {
-            levelDb = std::min (6.0f, levelDb + rateDb / fs);
+            levelDb = std::clamp (levelDb + rateDb / fs, -46.0f, 6.0f);     // rateDb < 0 : trop loin de l'ampli, le larsen s'eteint
             const float a = dbToLin (levelDb);
             out = std::tanh (a) * (1.0f / 0.9640276f);
         }
@@ -397,11 +306,17 @@ struct Voice
 
         // timbre : quasi sinusoidal au debut, s'enrichit (2e / 3e harmoniques) quand le larsen sature
         const float sat = std::min (1.0f, out * out);
+        // harmoniques coupees en douceur avant la moitie de la frequence d'echantillonnage : aucun repliement
+        const float fOut = w * ratio / twoPi;
+        const float k2 = std::clamp ((0.46f - 2.0f * fOut) * 14.0f, 0.0f, 1.0f), k3 = std::clamp ((0.46f - 3.0f * fOut) * 14.0f, 0.0f, 1.0f);
         const float c2 = (natural ? 0.12f : 0.09f) * sat, c3 = 0.05f * sat;
-        float s = std::cos (phi) + c2 * std::cos (2.0f * phi + 0.45f) + c3 * std::cos (3.0f * phi + 1.1f);
+        const float co = std::cos (phi), si = std::sin (phi);
+        const float co2 = 2.0f * co * co - 1.0f, si2 = 2.0f * si * co, co3 = co * co2 - si * si2, si3 = si * co2 + co * si2;
+        float s = co + k2 * c2 * (co2 * 0.900447f - si2 * 0.434966f) + k3 * c3 * (co3 * 0.453596f - si3 * 0.891207f);
         s *= 1.0f / (1.0f + 0.6f * (c2 + c3));
         const float breath = 1.0f + 0.035f * flutter.next() * sat;
-        return s * lvl * breath * target;
+        amp = lvl * breath * target;
+        return s * amp;
     }
 
     float progressDb() const    // niveau atteint par rapport a la pleine intensite (pour l'echelle de LED)
@@ -409,6 +324,9 @@ struct Voice
         if (stage == idle) return -60.0f;
         return linToDb (std::max (out * relGain, 1.0e-6f));
     }
+    float pllW = 0.0016f;
+    float amp = 0.0f;             // amplitude de sortie en cours (limiteur commun)
+    float rateMul = 1.0f;         // vitesse propre a cette voix (reprise apres un changement d'harmonique)
     bool primed = false;
     float fadeIn = 1.0f, fadeStep = 0.001f, wTarget = 0.0f, glideCoef = 0.001f;
     int age = 0;
@@ -424,106 +342,96 @@ public:
     {
         fs = (float) sampleRate;
         tracker.prepare (sampleRate);
+        partials.prepare (fs);
         inHp.highpass (fs, 22.0f, 0.707f);
         outHp.highpass (fs, 18.0f, 0.707f);
         for (auto& v : voices) { v.fs = fs; v.stage = Voice::idle; }
-        ctrlRing.assign ((size_t) std::ceil (0.12f * fs / 32.0f) + 2, 0.0f);
-        rmsRing.assign ((size_t) std::max (2, (int) std::round (0.02f * fs / 32.0f)), 0.0f);
-        rmsHist.assign ((size_t) std::ceil (0.2f * fs / 32.0f) + 2, 0.0f);
+        rmsLen  = std::clamp ((int) std::round (0.02f * fs / 32.0f), 2, rmsMax);
+        histLen = std::clamp ((int) std::ceil (0.2f * fs / 32.0f) + 2, 4, histMax);
         auto coef = [this] (float sec) { return 1.0f - std::exp (-1.0f / (sec * fs)); };
         kFastA = coef (0.0003f); kFastR = coef (0.030f);
         kSlowA = coef (0.005f);  kSlowR = coef (0.060f);
+        kDuckDn = coef (0.008f); kDuckUp = coef (0.020f); kLimR = coef (0.050f);
         reset();
     }
     void reset()
     {
-        tracker.reset(); inHp.reset(); outHp.reset();
+        tracker.reset(); partials.reset(); inHp.reset(); outHp.reset();
         for (auto& v : voices) v.stage = Voice::idle;
         envFast = envSlow = 0; notePeak = 0; noteAlive = false; noteAge = 0;
-        std::fill (ctrlRing.begin(), ctrlRing.end(), 0.0f);
-        std::fill (rmsRing.begin(), rmsRing.end(), 0.0f);
-        std::fill (rmsHist.begin(), rmsHist.end(), 0.0f);
-        rmsPos = histPos = 0; rmsNow = blockEnergy = 0.0f; legatoCount = 0;
-        ringPos = 0; ctrlCount = 0; refractory = 0; pendingNote = false;
-        stableCount = 0; lastF0 = 0; noteF0 = 0;
-        dryGain = 1.0f; fbGain = 0.0f; targetSm = 0.0f;
-        main = -1; natTimer = 0; dwell = 0;
+        std::fill (std::begin (rmsRing), std::end (rmsRing), 0.0f);
+        std::fill (std::begin (rmsHist), std::end (rmsHist), 0.0f);
+        rmsPos = histPos = ctrlCount = 0; rmsNow = blockEnergy = 0.0f;
+        noteF0 = 0; dryGain = 1.0f; fbGain = 0.0f; targetSm = 0.0f; duck = duckTarget = 1.0f; limEnv = 0.0f;
+        main = -1; natTimer = 0; dwell = 0; wasEngaged = false; engageKick = typeChanged = false; lastType = -1;
         meter.store (0.0f); shownHarmonic.store (0); shownHz.store (0.0f);
     }
 
     void process (float* const* io, int numCh, int n, const Params& p)
     {
-        const float gateDb = p.sensitivity == 0 ? -50.0f : (p.sensitivity == 2 ? -66.0f : -58.0f);
-        const float gateAmp = dbToLin (gateDb);
+        const float gateAmp = dbToLin (p.sensitivity == 0 ? -50.0f : (p.sensitivity == 2 ? -68.0f : -60.0f));
         // GAIN : niveau du larsen par rapport a l'attaque de la note (12 h ~ -4 dB, a fond +6 dB)
-        const float g = std::clamp (p.gain, 0.0f, 1.0f);
-        const float gainLin = 2.0f * std::pow (g, 1.6f);
-        // ONSET : 30 ms a 6 s pour atteindre la pleine intensite (12 h ~ 0,42 s)
+        const float prox = std::clamp (p.proximity, 0.0f, 1.0f), away = 1.0f - prox;
+        const float gainLin = 2.0f * std::pow (std::clamp (p.gain, 0.0f, 1.0f), 1.6f) * dbToLin (-15.0f * away);
+        // ONSET : 30 ms a 6 s pour atteindre la pleine intensite (12 h ~ 0,42 s), -40 dB -> +6 dB
         const float onsetSec = 0.03f * std::pow (200.0f, std::clamp (p.onset, 0.0f, 1.0f));
-        const float rate = 46.0f / onsetSec;                        // -40 dB -> +6 dB
+        const float loop = 1.0f - 1.55f * away;                     // gain de boucle : < 0 au-dela des deux tiers du recul, le larsen s'eteint
+        const float rate = loop >= 0.0f ? loop * 46.0f / onsetSec : loop * std::clamp (46.0f / onsetSec, 40.0f, 160.0f);
         const bool engaged = p.active;
         const float fbTarget = engaged ? 1.0f : 0.0f;
-        const float dryTarget = (! engaged || p.dry) ? 1.0f : 0.0f;
+        const float dryTarget = (p.dry || (! engaged && ! p.momentary)) ? 1.0f : 0.0f;
         const float smooth = 1.0f - std::exp (-1.0f / (0.012f * fs));
         const float smoothSlow = 1.0f - std::exp (-1.0f / (0.035f * fs));
 
         // mise en route / coupure du larsen
-        if (engaged && ! wasEngaged) { engageKick = true; }
+        if (engaged && ! wasEngaged) engageKick = true;
         if (! engaged && wasEngaged) for (auto& v : voices) v.startRelease (0.06f);
         wasEngaged = engaged;
         if (p.type != lastType && lastType >= 0 && engaged && noteAlive) typeChanged = true;
         lastType = p.type;
 
-        float meterNow = 0.0f;
         for (int i = 0; i < n; ++i)
         {
             float xin = 0.0f;
             for (int c = 0; c < numCh; ++c) xin += io[c][i];
             xin /= (float) std::max (1, numCh);
+            if (! (std::abs (xin) < 16.0f)) xin = 0.0f;              // valeur aberrante d'un plugin place avant : ignoree par l'analyse
             const float x = inHp.process (xin);
 
             blockEnergy += x * x;
-            // enveloppes
             const float ax = std::abs (x);
             envFast += (ax - envFast) * (ax > envFast ? kFastA : kFastR);
             envSlow += (ax - envSlow) * (ax > envSlow ? kSlowA : kSlowR);
+            partials.push (x);
 
-            // detection de hauteur (seulement quand il y a du signal)
-            if (tracker.push (x, envSlow > gateAmp * 0.5f))
-                onPitchFrame (p, rate, engaged);
-
-            // controle toutes les 32 echantillons : attaques, etouffement, vie de la note
-            if (++ctrlCount >= 32)
-            {
-                ctrlCount = 0;
-                control (p, gateAmp, rate, engaged);
-            }
+            if (const auto ev = tracker.push (x, gateAmp); ev != NoteTracker::none) onNoteEvent (ev, p, rate, engaged);
+            if (++ctrlCount >= 32) { ctrlCount = 0; control (p, gateAmp, rate, engaged); }
 
             // cible du larsen (relative a l'attaque de la note), lissee (pedale d'expression)
             const float tgt = std::min (0.95f, notePeak * gainLin);
             targetSm += (tgt - targetSm) * smoothSlow;
-            dryGain += (dryTarget - dryGain) * smooth;
-            fbGain  += (fbTarget - fbGain) * smooth;
+            dryGain = std::abs (dryTarget - dryGain) < 1.0e-5f ? dryTarget : dryGain + (dryTarget - dryGain) * smooth;
+            fbGain  = std::abs (fbTarget - fbGain) < 1.0e-5f ? fbTarget : fbGain + (fbTarget - fbGain) * smooth;
+            duck += (duckTarget - duck) * (duckTarget < duck ? kDuckDn : kDuckUp);
 
-            const float floorAmp = std::max (1.0e-5f, notePeak * 0.0015f);
             float fb = 0.0f;
+            bool alive = false;
+            const float floorAmp = std::max (1.0e-5f, notePeak * 0.0015f);
             for (auto& v : voices)
-                fb += v.process (x, targetSm, floorAmp, p.type >= natLow);
-            fb = outHp.process (fb) * fbGain;
-            // limiteur doux : jamais de debordement meme avec deux voix en fondu
-            const float afb = std::abs (fb);
-            if (afb > 0.6f) fb = std::copysign (0.6f + 0.35f * std::tanh ((afb - 0.6f) / 0.35f), fb);
+                if (v.stage != Voice::idle) { fb += v.process (x, targetSm, floorAmp, p.type >= natLow); ampSum += v.amp; alive = true; }
+            // limiteur sur l'enveloppe connue des voix : le timbre reste intact (aucune distorsion ajoutee)
+            limEnv = std::max (ampSum, limEnv + (ampSum - limEnv) * kLimR); ampSum = 0.0f;
+            if (limEnv > 0.6f) fb *= (0.6f + 0.35f * std::tanh ((limEnv - 0.6f) / 0.35f)) / limEnv;
+            fb = (alive || tail > 0) ? outHp.process (fb * duck) * fbGain : 0.0f;
+            if (alive) tail = (int) (0.2f * fs); else if (tail > 0 && --tail == 0) outHp.reset();
 
             for (int c = 0; c < numCh; ++c)
-                io[c][i] = io[c][i] * dryGain + fb;
+                io[c][i] = io[c][i] * dryGain + fb;                  // effet coupe : signal sec identique au bit pres
         }
 
         // echelle de LED : progression du larsen principal (centre = effet actif)
-        if (main >= 0)
-        {
-            const float db = voices[main].progressDb();
-            meterNow = std::clamp ((db + 30.0f) / 30.0f, 0.0f, 1.0f);
-        }
+        float meterNow = 0.0f;
+        if (main >= 0) meterNow = std::clamp ((voices[main].progressDb() + 30.0f) / 30.0f, 0.0f, 1.0f);
         meter.store (engaged ? meterNow : 0.0f, std::memory_order_relaxed);
     }
 
@@ -533,95 +441,84 @@ public:
     std::atomic<float> shownHz { 0.0f };
 
 private:
-    // ---------------------------------------------------------------- analyse de hauteur
-    void onPitchFrame (const Params& p, float rate, bool engaged)
+    // ---------------------------------------------------------------- evenements du suivi de note
+    void onNoteEvent (NoteTracker::Event ev, const Params& p, float rate, bool engaged)
     {
-        if (! tracker.voiced) { stableCount = 0; return; }
-        const float f = tracker.f0;
-        const float cents = lastF0 > 0.0f ? 1200.0f * std::abs (std::log2 (f / lastF0)) : 9999.0f;
-        lastF0 = f;
-        stableCount = cents < 45.0f ? stableCount + 1 : 0;
-
-        if (stableCount < 1) return;                          // deux trames concordantes
-
-        if (pendingNote)
+        switch (ev)
         {
-            if (noteAge < 0.035f) return;                     // fenetre d'analyse encore occupee par la note precedente
-            // nouvelle note (apres une attaque) : on lance la floraison
-            pendingNote = false;
-            noteF0 = f;
-            if (engaged) launch (p, -40.0f, rate, 0.05f);
-            return;
-        }
-        if (! noteAlive) return;
-
-        const float jump = noteF0 > 0.0f ? 1200.0f * std::log2 (f / noteF0) : 0.0f;
-        if (std::abs (jump) < 70.0f)
-        {
-            legatoCount = 0;
-            // vibrato, tire, glissando : la voix suit (le verrouillage de phase fait le detail)
-            noteF0 = f;
-            if (main >= 0 && voices[main].stage == Voice::bloom)
-                voices[main].retune (lockFreqFor (voices[main].harmonic, f, p.type));
-            return;
-        }
-        // changement de note sans attaque (legato, hammer-on) : le larsen glisse et se reforme en partie.
-        // Il faut 3 trames concordantes, une note bien periodique et un niveau qui tient (pas une corde qui s'eteint)
-        if (tracker.aperiodicity > 0.2f || rmsNow < notePeak * 0.02f) { legatoCount = 0; return; }
-        const float dl = legatoF > 0.0f ? 1200.0f * std::abs (std::log2 (f / legatoF)) : 9999.0f;
-        legatoF = f;
-        legatoCount = dl < 45.0f ? legatoCount + 1 : 1;
-        if (legatoCount < 3) return;
-        legatoCount = 0;
-        noteF0 = f;
-        if (engaged)
-        {
-            if (main >= 0 && voices[main].stage == Voice::bloom && p.type != natLow && p.type != natHigh)
-            {
-                auto& v = voices[main];
-                v.retune (lockFreqFor (v.harmonic == 0 ? 1 : v.harmonic, f, p.type), true);
-                v.levelDb = std::max (-40.0f, std::min (v.levelDb, 6.0f) - 5.0f);   // le larsen se reforme sur la nouvelle note
-                v.rateDb = rate * 1.6f;
-                shownHz.store (v.lockHz * v.ratio);
-            }
-            else
-            {
-                float startDb = -40.0f;
-                if (main >= 0 && voices[main].stage == Voice::bloom) startDb = std::max (-40.0f, voices[main].levelDb - 10.0f);
-                launch (p, startDb, rate * 1.6f, 0.08f);
-            }
+            case NoteTracker::attack:                                // coup de mediator : le larsen en cours s'efface en attendant la hauteur
+                duckTarget = 0.12f; peakHold = envFast; peakAge = 0.0f; break;
+            case NoteTracker::resumed:                               // bruit de main : rien n'a change
+                duckTarget = 1.0f; break;
+            case NoteTracker::noPitch:
+                duckTarget = 1.0f;
+                noteAlive = false;
+                for (auto& v : voices) v.startRelease (0.05f);
+                break;
+            case NoteTracker::noteOn:
+                noteF0 = tracker.f0; noteAlive = true; noteAge = 0.0f;
+                notePeak = std::max (peakAge < 0.3f ? peakHold : 0.0f, envFast);
+                newNoteRandomness();
+                duckTarget = 1.0f;
+                if (engaged) launch (p, -40.0f, 1.0f, 0.045f);
+                else for (auto& v : voices) v.startRelease (0.045f);
+                break;
+            case NoteTracker::slurred:
+                noteF0 = tracker.f0;
+                if (! noteAlive) { noteAlive = true; noteAge = 0.0f; notePeak = std::max (notePeak * 0.5f, envFast); }
+                if (engaged) slur (p, rate);
+                break;
+            default: break;
         }
     }
 
-    float lockFreqFor (int h, float f, int type) const
+    // changement de note sans attaque (legato, hammer-on) : le larsen glisse et se reforme en partie
+    void slur (const Params& p, float)
     {
-        return type == sub ? f : f * (float) h;
+        if (main >= 0 && voices[main].stage == Voice::bloom && p.type != natLow && p.type != natHigh)
+        {
+            auto& v = voices[main];
+            const int h = std::max (1, v.harmonic);
+            v.retune (noteF0 * (float) h, true);
+            v.levelDb = std::max (-40.0f, std::min (v.levelDb, 6.0f) - 5.0f);
+            v.rateMul = 1.6f;
+            shownHz.store (v.lockHz * v.ratio);
+        }
+        else
+        {
+            float startDb = -40.0f;
+            if (main >= 0 && voices[main].stage == Voice::bloom) startDb = std::max (-40.0f, voices[main].levelDb - 10.0f);
+            launch (p, startDb, 1.6f, 0.08f);
+        }
     }
 
-    int harmonicFor (int type) const
+    int harmonicFor (const Params& p) const
     {
-        switch (type)
+        switch (p.type)
         {
             case sub:    return 0;
             case first:  return 1;
             case second: return 2;
             case third:  return 3;
             case fifth:  return 5;
-            default:     return chooseNatural (type, -1);
+            default:     return chooseNatural (p, -1);
         }
     }
 
     // NAT LOW / NAT HI : le partiel qui « gagne » depend de son energie dans la corde (attaque, micro, tonalite),
-    // d'une courbe de resonance de la boucle, et d'un peu de hasard par note (comme un vrai larsen)
-    int chooseNatural (int type, int current) const
+    // d'une courbe de resonance de la boucle, de la distance a l'ampli (phase de l'onde qui revient sur la corde),
+    // et d'un peu de hasard par note (comme un vrai larsen)
+    int chooseNatural (const Params& p, int current) const
     {
         static const int candLow[] = { 1, 2, 3, 4 };
         static const int candHigh[] = { 1, 2, 3, 4, 5, 6, 8 };
-        const bool hi = type == natHigh;
+        const bool hi = p.type == natHigh;
         const int* cand = hi ? candHigh : candLow;
         const int nc = hi ? 7 : 4;
-        // le centre de resonance descend quand la note vieillit (les aigus s'eteignent avant les graves)
-        const float centre = hi ? std::max (330.0f, 1150.0f * std::pow (2.0f, -0.32f * noteAge)) : 300.0f;
+        const float away = 1.0f - std::clamp (p.proximity, 0.0f, 1.0f);
+        // le centre de resonance descend quand la note vieillit (les aigus s'eteignent avant les graves) et quand on s'eloigne
+        const float centre = hi ? std::max (330.0f, 1150.0f * std::pow (2.0f, -0.32f * noteAge - 1.2f * away)) : 300.0f;
+        const float metres = 0.3f + 2.2f * away;
         int best = cand[0];
         float bestScore = -1.0f, curScore = 0.0f;
         for (int k = 0; k < nc; ++k)
@@ -629,12 +526,15 @@ private:
             const int h = cand[k];
             const float hz = noteF0 * (float) h;
             if (hz > 7000.0f || hz < 35.0f) continue;
-            const float amp = tracker.partialAmp (hz, 1024);
+            const float amp = partials.amp (hz);
             const float oct = std::log2 (hz / centre);
             float w = std::exp (-0.5f * oct * oct / (1.15f * 1.15f));
             static const float prefLow[9]  = { 0, 1.0f, 1.15f, 0.9f, 0.75f, 0, 0, 0, 0 };
             static const float prefHigh[9] = { 0, 0.45f, 0.8f, 1.0f, 1.0f, 0.9f, 0.85f, 0, 0.7f };
             w *= hi ? prefHigh[h] : prefLow[h];
+            // en phase, l'onde de l'ampli entretient la corde ; en opposition, elle la freine (sans effet tout pres : reglage d'origine)
+            const float depth = std::min (0.75f, 2.5f * away);
+            w *= 1.0f - depth * (0.5f - 0.5f * std::cos (twoPi * hz * (metres - 0.3f) / 343.0f));
             const float score = std::pow (amp + 1.0e-7f, 0.8f) * w * noteRand[h];
             if (score > bestScore) { bestScore = score; best = h; }
             if (h == current) curScore = score;
@@ -647,10 +547,10 @@ private:
         return best;
     }
 
-    void launch (const Params& p, float startDb, float rateUsed, float fadeOld)
+    void launch (const Params& p, float startDb, float rateMul, float fadeOld)
     {
         if (noteF0 <= 0.0f) return;
-        int h = harmonicFor (p.type);
+        int h = harmonicFor (p);
         float ratio = 1.0f, lockHz;
         if (h == 0)
         {
@@ -664,11 +564,11 @@ private:
             while (h > 1 && noteF0 * (float) h > 8500.0f) h = h == 5 ? 3 : h - 1;
             lockHz = noteF0 * (float) h;
         }
-        startVoice (lockHz, ratio, h, startDb, rateUsed, fadeOld);
+        startVoice (lockHz, ratio, h, startDb, rateMul, fadeOld);
         natTimer = 0; dwell = 0;
     }
 
-    void startVoice (float lockHz, float ratio, int h, float startDb, float rate, float fadeOld)
+    void startVoice (float lockHz, float ratio, int h, float startDb, float rateMul, float fadeOld)
     {
         for (auto& v : voices) if (v.stage != Voice::idle) v.startRelease (fadeOld);
         // voix libre, sinon celle qui s'est le plus eteinte (jamais la voix principale en cours)
@@ -681,7 +581,8 @@ private:
             if (k != main && l < lowest) { lowest = l; slot = k; }
         }
         if (slot < 0) slot = (main + 1) % numVoices;
-        voices[slot].start (lockHz, ratio, h, startDb, rate, ++seedCounter);
+        voices[slot].start (lockHz, ratio, h, startDb, 0.0f, ++seedCounter, tracker.chord);
+        voices[slot].rateMul = rateMul;
         main = slot;
         shownHarmonic.store (ratio < 1.0f ? -1 : h);
         shownHz.store (lockHz * ratio);
@@ -701,53 +602,34 @@ private:
     {
         const float dt = 32.0f / fs;
         // RMS glissant sur ~20 ms
-        rmsRing[(size_t) rmsPos] = blockEnergy; blockEnergy = 0.0f;
-        rmsPos = (rmsPos + 1) % (int) rmsRing.size();
+        rmsRing[rmsPos] = blockEnergy; blockEnergy = 0.0f;
+        rmsPos = (rmsPos + 1) % rmsLen;
         float esum = 0.0f;
-        for (float v : rmsRing) esum += v;
-        rmsNow = std::sqrt (esum / (32.0f * (float) rmsRing.size()));
-        rmsHist[(size_t) histPos] = rmsNow;
-        histPos = (histPos + 1) % (int) rmsHist.size();
-        ctrlRing[(size_t) ringPos] = envFast;
-        ringPos = (ringPos + 1) % (int) ctrlRing.size();
+        for (int k = 0; k < rmsLen; ++k) esum += rmsRing[k];
+        rmsNow = std::sqrt (esum / (32.0f * (float) rmsLen));
+        rmsHist[histPos] = rmsNow;
+        histPos = (histPos + 1) % histLen;
         auto rmsPast = [this] (float sec)
         {
-            const int sz = (int) rmsHist.size();
-            const int k = std::clamp ((int) std::round (sec * fs / 32.0f), 1, sz - 1);
-            return rmsHist[(size_t) ((histPos - 1 - k + sz * 4) % sz)];
+            const int k = std::clamp ((int) std::round (sec * fs / 32.0f), 1, histLen - 1);
+            return rmsHist[(histPos - 1 - k + histLen * 4) % histLen];
         };
-        auto past = [this] (float sec)
-        {
-            const int k = std::clamp ((int) std::round (sec * fs / 32.0f), 1, (int) ctrlRing.size() - 1);
-            return ctrlRing[(size_t) ((ringPos - 1 - k + (int) ctrlRing.size() * 4) % (int) ctrlRing.size())];
-        };
-        if (refractory > 0) refractory -= dt;
 
-        // attaque de mediator : l'enveloppe rapide double en ~15 ms et passe le seuil
-        // reference : maximum de l'enveloppe 25 a 45 ms plus tot (couvre une periode des notes les plus graves)
-        const float before = std::max (past (0.025f), std::max (past (0.035f), past (0.045f)));
-        if (refractory <= 0.0f && envFast > gateAmp && envFast > 2.0f * before + gateAmp * 0.2f)
-        {
-            refractory = 0.07f;
-            noteAlive = true; noteAge = 0.0f; notePeak = envFast;
-            pendingNote = true; stableCount = 0;
-            newNoteRandomness();
-            // la corde est re-attaquee : le larsen en cours est coupe net puis se reconstruit
-            for (auto& v : voices) v.startRelease (0.045f);
-        }
+        peakAge += dt;
+        if (tracker.isPending()) { if (peakAge < 0.09f) peakHold = std::max (peakHold, envFast); }
         if (noteAlive)
         {
             noteAge += dt;
-            if (noteAge < 0.09f) notePeak = std::max (notePeak, envFast);
+            if (noteAge < 0.06f) notePeak = std::max (notePeak, envFast);
             // corde etouffee : chute rapide du RMS (> 18 dB en 80 ms) ; un declin naturel est bien plus lent
             const float prev = rmsPast (0.08f);
-            const bool muted = noteAge > 0.12f && prev > gateAmp * 0.7f && rmsNow < prev * 0.125f;
+            const bool muted = noteAge > 0.05f && prev > gateAmp * 0.7f && rmsNow < prev * 0.125f;
             // corde eteinte : sous le seuil, ou 56 dB sous l'attaque
             const bool dead = envSlow < std::max (gateAmp * 0.35f, notePeak * 0.0016f);
             if (muted || dead)
             {
-                noteAlive = false; pendingNote = false;
-                for (auto& v : voices) v.startRelease (muted ? 0.07f : 0.35f);
+                noteAlive = false; tracker.endNote();
+                for (auto& v : voices) v.startRelease (muted ? 0.04f : 0.35f);
             }
         }
 
@@ -755,22 +637,35 @@ private:
         if (engageKick)
         {
             engageKick = false;
-            if (noteAlive && ! pendingNote && noteF0 > 0.0f) launch (p, -40.0f, rate, 0.05f);
+            if (noteAlive && noteF0 > 0.0f) launch (p, -40.0f, 1.0f, 0.05f);
         }
         // TYPE tourne pendant que ca larsene : passage sur la nouvelle harmonique
         if (typeChanged)
         {
             typeChanged = false;
             if (noteAlive && noteF0 > 0.0f && engaged)
+                launch (p, main >= 0 ? std::max (-40.0f, voices[main].levelDb - 6.0f) : -40.0f, 1.5f, 0.09f);
+        }
+
+        // tires, glissandos, vibrato : la voix suit la hauteur (le verrouillage de phase fait le detail) ;
+        // ONSET et PROXIMITY agissent en direct sur la montee
+        if (noteAlive && ! tracker.isPending()) noteF0 = tracker.f0;
+        if (main >= 0 && voices[main].stage == Voice::bloom)
+        {
+            auto& v = voices[main];
+            if (noteAlive && ! tracker.isPending() && noteF0 > 0.0f)
             {
-                float startDb = (main >= 0) ? std::max (-40.0f, voices[main].levelDb - 6.0f) : -40.0f;
-                launch (p, startDb, rate * 1.5f, 0.09f);
+                const float want = noteF0 * (float) std::max (1, v.harmonic);
+                if (std::abs (want / v.lockHz - 1.0f) > 0.0004f) v.retune (want);
+                const float shown = shownHz.load (std::memory_order_relaxed), nowHz = want * v.ratio;
+                if (shown <= 0.0f || std::abs (nowHz / shown - 1.0f) > 0.03f) shownHz.store (nowHz, std::memory_order_relaxed);   // tire : la note affichee suit
             }
+            v.rateDb = rate >= 0.0f ? rate * v.rateMul : rate;
         }
 
         // modes naturels : le larsen peut sauter sur un autre partiel en cours de note
         if (engaged && noteAlive && (p.type == natLow || p.type == natHigh) && main >= 0
-            && voices[main].stage == Voice::bloom && noteF0 > 0.0f)
+            && voices[main].stage == Voice::bloom && noteF0 > 0.0f && ! tracker.isPending())
         {
             natTimer += dt; dwell += dt;
             const float minDwell = p.type == natHigh ? 0.35f : 0.6f;
@@ -778,11 +673,12 @@ private:
             {
                 natTimer = 0.0f;
                 const int cur = voices[main].harmonic;
-                const int nh = chooseNatural (p.type, cur);
+                const int nh = chooseNatural (p, cur);
                 if (nh != cur && nh * noteF0 < 8500.0f)
                 {
-                    const float startDb = std::max (-40.0f, std::min (voices[main].levelDb, 6.0f) - 12.0f);
-                    startVoice (noteF0 * (float) nh, 1.0f, nh, startDb, rate * 2.0f, 0.09f);
+                    // l'ancien partiel decroit pendant que le nouveau prend le dessus
+                    const float startDb = std::max (-40.0f, std::min (voices[main].levelDb, 6.0f) - 14.0f);
+                    startVoice (noteF0 * (float) nh, 1.0f, nh, startDb, 2.0f, 0.14f);
                     dwell = 0.0f;
                 }
             }
@@ -791,21 +687,21 @@ private:
     }
 
     float fs = 48000.0f;
-    PitchTracker tracker;
+    NoteTracker tracker;
+    PartialMeter partials;
     Biquad inHp, outHp;
-    static constexpr int numVoices = 3;
+    static constexpr int numVoices = 4;
     Voice voices[numVoices];
-    int main = -1;
-    float envFast = 0, envSlow = 0, notePeak = 0, noteAge = 0, refractory = 0;
-    bool noteAlive = false, pendingNote = false, wasEngaged = false, engageKick = false, typeChanged = false;
+    int main = -1, tail = 0;
+    float envFast = 0, envSlow = 0, notePeak = 0, noteAge = 0, peakHold = 0, peakAge = 0;
+    bool noteAlive = false, wasEngaged = false, engageKick = false, typeChanged = false;
     int lastType = -1;
-    std::vector<float> ctrlRing, rmsRing, rmsHist;
-    int rmsPos = 0, histPos = 0, legatoCount = 0;
-    float rmsNow = 0.0f, blockEnergy = 0.0f, legatoF = 0.0f;
-    int ringPos = 0, ctrlCount = 0, stableCount = 0;
-    float lastF0 = 0, noteF0 = 0;
-    float dryGain = 1.0f, fbGain = 0.0f, targetSm = 0.0f;
-    float kFastA = 0.07f, kFastR = 0.0007f, kSlowA = 0.004f, kSlowR = 0.0003f;
+    static constexpr int rmsMax = 160, histMax = 1400;                // jusqu'a 192 kHz
+    float rmsRing[rmsMax] {}, rmsHist[histMax] {};
+    int rmsLen = 30, histLen = 302, rmsPos = 0, histPos = 0, ctrlCount = 0;
+    float rmsNow = 0.0f, blockEnergy = 0.0f, noteF0 = 0;
+    float dryGain = 1.0f, fbGain = 0.0f, targetSm = 0.0f, duck = 1.0f, duckTarget = 1.0f, limEnv = 0.0f, ampSum = 0.0f;
+    float kFastA = 0.07f, kFastR = 0.0007f, kSlowA = 0.004f, kSlowR = 0.0003f, kDuckDn = 0.003f, kDuckUp = 0.001f, kLimR = 0.0004f;
     float natTimer = 0, dwell = 0;
     float noteRand[9] = { 1, 1, 1, 1, 1, 1, 1, 1, 1 };
     uint32_t rng = 0x9E3779B9u, seedCounter = 1;

@@ -8,7 +8,7 @@
 
 //==============================================================================
 // FREAKOUT (NINE HANDS | DSP) - generateur de larsen naturel.
-// Voir README.md et FreakoutDSP.h.
+// Moteur : FreakoutDSP.h (larsen) et NoteTracker.h (suivi de note). Historique : CHANGELOG.md.
 //==============================================================================
 
 struct FreakoutPreset
@@ -64,8 +64,8 @@ public:
     void setParamValue (const juce::String& id, float plain);
 
     // anti-gel : pointeurs des parametres mis en cache au demarrage (aucune recherche par chaine dans processBlock)
-    enum RawIndex { rGain, rOnset, rType, rMomentary, rDry, rActive, rSens, rMidiFs, numRaw };
-    static constexpr const char* rawIds[numRaw] = { "gain", "onset", "type", "momentary", "dry", "active", "sensitivity", "midiFsMode" };
+    enum RawIndex { rGain, rOnset, rType, rMomentary, rDry, rActive, rSens, rMidiFs, rProx, numRaw };
+    static constexpr const char* rawIds[numRaw] = { "gain", "onset", "type", "momentary", "dry", "active", "sensitivity", "midiFsMode", "proximity" };
     std::atomic<float>* rawPtr[numRaw] {};
     float rawAt (int i) const { return rawPtr[i]->load (std::memory_order_relaxed); }
     float raw (const char* id) const
@@ -95,15 +95,20 @@ public:
         ccDry = 24,         // >= 64 : ON
         ccFootswitch = 25   // footswitch (effet on / off)
     };
-    static constexpr int numKnobs = 2;
-    static const char* knobId (int i) { return i == 0 ? "gain" : "onset"; }
+    // commandes continues (pedale d'expression) : GAIN, ONSET, et PROXIMITY = distance guitare / ampli
+    static constexpr int numKnobs = 3;
+    static constexpr int knobLearn[numKnobs] = { 0, 1, 6 };                // index MIDI Learn (et file anti-gel) de chacune
+    static constexpr int knobRaw[numKnobs]   = { rGain, rOnset, rProx };
+    static constexpr float knobMax[numKnobs] = { 10.0f, 10.0f, 1.0f };
+    static int knobOfLearn (int learn) { for (int k = 0; k < numKnobs; ++k) if (knobLearn[k] == learn) return k; return -1; }
+    std::atomic<bool> proxInvert { false };      // pedale d'expression inversee (talon = pres de l'ampli)
 
     // v1.1 MIDI Learn : toutes les commandes de la facade (meme ordre que la file anti-gel queuedId)
     // v1.2.1 : aucun CC assigne par defaut (MIDI Learn uniquement) ; legacyCC = ancienne table d'usine (CC 20 a 25),
     // servant seulement a reconnaitre un ancien projet jamais modifie (table videe au chargement)
     enum LearnType { learnContinuous, learnToggle, learnSelector, learnFootswitch };
     struct LearnDef { const char* id; const char* name; int legacyCC; int type; int positions; };
-    static constexpr int numLearn = 6;
+    static constexpr int numLearn = 7;
     static const LearnDef& learnDef (int i);
     std::atomic<int> ccMap[numLearn];            // numero de CC de chaque commande, -1 = non assigne
     std::atomic<int> learnTarget { -1 };         // commande en attente d'un CC (-1 = pas de learn)
@@ -111,13 +116,17 @@ public:
     void clearMidiMap();                         // efface toutes les assignations (aucun CC par defaut)
 
 private:
-    void handleMidi (juce::MidiBuffer& midi);
+    void handleMidiMessage (const juce::MidiMessage& m, juce::int64 when);
     void setParamFromAudio (int queueIndex, float plain);
     void timerCallback() override;
-    static constexpr int numQueued = 6;     // gain, onset, type, momentary, dry, active
+    static constexpr int numQueued = 7;     // gain, onset, type, momentary, dry, active, proximity
     static const char* queuedId (int i);
+    // valeur recue en MIDI : appliquee au son immediatement (au bon echantillon), puis transmise au DAW par le timer
     std::atomic<float> pendingValue[numQueued];
-    std::atomic<bool>  pendingSet[numQueued];
+    std::atomic<juce::uint32> pendingSeq[numQueued], handledSeq[numQueued];
+    bool  isPendingRt (int qi) const { return pendingSeq[qi].load (std::memory_order_acquire) != handledSeq[qi].load (std::memory_order_acquire); }
+    float valueRt (int qi, int rawIndex) const { return isPendingRt (qi) ? pendingValue[qi].load (std::memory_order_relaxed) : rawAt (rawIndex); }
+    void render (juce::AudioBuffer<float>&, int start, int num);
     void handleAsyncUpdate() override;
     float mapCC (int knob, float raw01);
 
