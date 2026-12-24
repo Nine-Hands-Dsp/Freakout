@@ -123,6 +123,7 @@ public:
         env = fastE = hfE = hfBlock = enBlock = hfPrev = enPrev = 0.0f;
         onsetAge = 1 << 20; sinceOnset = 1 << 20;
         pending = sounding = chord = isChord = strongOnset = false;
+        fNow = fRaw = slope = 0.0f; sameNote = false; miss = 0;
         f0 = period = 0.0f; clarity = 0.0f; candF = 0.0f; candCount = 0;
     }
 
@@ -175,11 +176,15 @@ public:
         ++frame;
         if (env < gateAmp * 0.4f) { if (pending && onsetAge > (int) (0.05 * fs)) { pending = false; return noPitch; } return ev; }
         if (pending) { const Event e = analysePending(); return e != none ? e : ev; }
-        if (sounding && (frame & 1) == 0) { const Event e = analyseHeld(); return e != none ? e : ev; }
+        if (sounding && (motion > 0.0f || (frame & 1) == 0)) { const Event e = analyseHeld(); return e != none ? e : ev; }
         return ev;
     }
 
     float f0 = 0.0f;               // hauteur de la note (Hz), suivie en continu
+    float fNow = 0.0f;             // hauteur a l'instant present : retard de la fenetre d'analyse compense (tires, vibrato, tige)
+    float motion = 0.0f;           // 0 = note droite, 1 = tire, vibrato ou tige en cours
+    bool  sameNote = false;        // dernier noteOn : meme note rejouee (tremolo au mediator)
+    float secondsSinceOnset() const { return (float) onsetAge / (float) fs; }
     bool  chord = false;           // accord : f0 = sa note la plus grave
     float clarity = 0.0f;
     float fsd = 8000.0f;
@@ -267,14 +272,18 @@ private:
     Event confirm (float f, bool asChord)
     {
         pending = false; candCount = 0;
+        sameNote = false;
         if (sounding)
         {
             float coh, ref, ratio; continuity (coh, ref, ratio);
+            sameNote = std::abs (semis (f, fNow > 0.0f ? fNow : f0)) < 0.9f || std::abs (semis (f, f0)) < 0.7f;
             // meme hauteur : corde rejouee, ou simple bruit de main ? (la vibration continue-t-elle sans rupture ?)
             if (std::abs (semis (f, f0)) < 0.7f) { if (ratio < 1.12f && coh > std::min (0.955f, ref - 0.03f)) return resumed; }
             else if (! strongOnset && ratio < 0.10f) return resumed;  // reste d'une corde etouffee : pas une nouvelle note
         }
-        f0 = f; period = fsd / f; chord = asChord; sounding = true;
+        if (sameNote && std::abs (semis (f, f0)) < 0.4f) { fRaw = f0; miss = 0; }     // meme note rejouee : la hauteur etablie, plus precise que celle de l'attaque, est gardee
+        else setPitch (f);
+        chord = asChord; sounding = true;
         return noteOn;
     }
 
@@ -282,18 +291,36 @@ private:
     Event analyseHeld()
     {
         float f = 0.0f, clar = 0.0f;
+        hopSec = (float) (std::clamp (frame - lastFrame, 1, 8) * hop) / fsd; lastFrame = frame;
         const bool ok = detect (f, clar, 1 << 24, 0.0f);
         clarity = clar;
         envHist[envPos] = env; const float before = envHist[(envPos + 32 - 20) & 31]; envPos = (envPos + 1) & 31;
         const bool dying = env < 0.45f * before;                      // la corde s'eteint : ce qui reste (ronflette, bruit de main) n'est pas une note
-        if (! ok || isChord) { candCount = 0; return none; }
+        if (! ok || isChord) { candCount = 0; ++miss; if (miss > 6) { fNow = f0; slope = 0.0f; } return none; }
         const float d = semis (f, f0);
-        if (std::abs (d) < 0.8f)
+        // tire, vibrato, tige : la hauteur bouge sans rupture d'une analyse a l'autre, meme tres vite (jusqu'a 1 demi-ton par analyse)
+        const bool smooth = std::abs (semis (f, fRaw > 0.0f ? fRaw * std::pow (2.0f, slope * hopSec / 12.0f) : f0)) < 0.55f + 0.35f * (float) std::min (miss, 3);
+        if (std::abs (d) < 0.8f || smooth)
         {
             candCount = 0;
-            if (clar > 0.80f && ! chord) { f0 += (f - f0) * 0.6f; period = fsd / f0; }
+            if (chord) return none;
+            if (clar < (std::abs (slope) > 8.0f ? 0.55f : 0.78f)) { ++miss; return none; }
+            // filtre position + vitesse (alpha-beta) : suit une hauteur qui bouge sans trainer, puis l'avance de l'age de la mesure
+            const float dt = hopSec * (float) (1 + miss);
+            fRaw *= std::pow (2.0f, slope * dt / 12.0f);
+            const float r = semis (f, fRaw);
+            fRaw *= std::pow (2.0f, 0.6f * r / 12.0f);
+            slope = std::clamp (slope + 0.25f * r / dt, -160.0f, 160.0f);
+            miss = 0;
+            // la main bouge-t-elle ? (maintenu ~120 ms : les extremes d'un vibrato ne sont pas un arret)
+            const float mv = std::clamp ((std::abs (slope) - 2.5f) / 5.0f, 0.0f, 1.0f);
+            motion = std::max (mv, motion - dt / 0.12f);
+            f0 += (f - f0) * (0.10f + 0.40f * motion); period = fsd / f0;
+            const float ahead = fRaw * std::pow (2.0f, std::clamp (slope * (lastDelay + 0.0015f), -1.0f, 1.0f) / 12.0f);
+            fNow = f0 + (ahead - f0) * motion;
             return none;
         }
+        ++miss;
         if (dying || clar < (chord ? 0.95f : 0.90f)) { candCount = 0; return none; }
         // la moitie ou le double de la periode sont souvent la meme corde dont le timbre change : exiger davantage
         const float ad = std::abs (d);
@@ -305,9 +332,11 @@ private:
         if (q > 1.9f && std::abs (q - std::round (q)) < 0.02f * q) { if (chord || candCount < 70) return none; }
         const int need = (harmonicJump ? 14 : 6) * (chord ? 4 : 1);
         if (candCount < need) return none;
-        candCount = 0; f0 = f; period = fsd / f; chord = false;
+        candCount = 0; setPitch (f); chord = false;
         return slurred;
     }
+
+    void setPitch (float f) { f0 = fNow = fRaw = f; period = fsd / f; slope = 0.0f; motion = 1.0f; miss = 0; lastFrame = frame; }
 
     // ------------------------------------------------------------------ NSDF a fenetre par decalage
     float nsdfAt (int tau, int end) const
@@ -323,7 +352,7 @@ private:
         const float mm = m[0] + m[1] + m[2] + m[3];
         return mm > 1.0e-14f ? 2.0f * (r[0] + r[1] + r[2] + r[3]) / mm : 0.0f;
     }
-    int window (int tau) const { return std::max ((int) (0.011f * fsd), (int) ((float) tau * 0.8f)); }
+    int window (int tau) const { return std::max ((int) ((pending || chord ? 0.011f : 0.005f) * fsd), (int) ((float) tau * (pending || chord ? 0.8f : 0.7f))); }
 
     // comb > 0 : analyse de ce qui reste une fois retiree une corde de periode comb
     bool detect (float& f, float& clar, int avail, float comb)
@@ -373,16 +402,17 @@ private:
                 for (int d = -3; d <= 3; ++d) if (nsdf[c + d] > cv) { cv = nsdf[c + d]; ci = c + d; }
                 if (cv > 0.85f && cv > clar + 0.10f) { sel = ci; clar = cv; break; }
             }
-        float T = refine (sel);
+        float T = refine (sel); int span = sel;
         // precision : la meme note vue sur 2, 4, 8 periodes (erreur divisee d'autant)
         for (int m = 2; m <= 8; m *= 2)
         {
             const int c = (int) std::lround (T * (float) m);
-            if (c + 2 > top) break;
+            if (c + 2 > top || (! pending && motion > 0.0f && (float) c > 0.005f * fsd)) break;     // main qui bouge : mesure courte, donc recente
             int ci = c; for (int d = -1; d <= 1; ++d) if (nsdf[c + d] > nsdf[ci]) ci = c + d;
-            if (nsdf[ci] < 0.85f * clar || nsdf[ci] < nsdf[ci - 1] || nsdf[ci] < nsdf[ci + 1]) break;
-            T = refine (ci) / (float) m;
+            if (nsdf[ci] < (pending ? 0.85f : 0.965f) * clar || nsdf[ci] < nsdf[ci - 1] || nsdf[ci] < nsdf[ci + 1]) break;
+            T = refine (ci) / (float) m; span = ci;
         }
+        lastDelay = 0.5f * (float) (window (span) + span) / fsd;      // age moyen de la mesure
 
         // power chord (fondamentale + quinte, avec ou sans octave)
         if (comb <= 0.0f && (clar < 0.95f || 2.0f * T < fsd / fMin))
@@ -587,7 +617,8 @@ private:
     int   hfLen = 120, hfCount = 0, decim = 6, decCount = 0, hopCount = 0, writePos = 0, frame = 0;
     int   hfAge = 1 << 20, onsetAge = 1 << 20, sinceOnset = 1 << 20, lastTop = 0, candCount = 0;
     bool  pending = false, sounding = false, isChord = false, strongOnset = false;
-    int   chordCount = 0;
+    int   chordCount = 0, miss = 0, lastFrame = 0;
+    float fRaw = 0.0f, slope = 0.0f, lastDelay = 0.0f, hopSec = 0.004f;
     float period = 0.0f, candF = 0.0f, chordF = 1.0f, envHist[32] {};
     int   envPos = 0;
     float ring[ringSize] {}, lin[ringSize] {}, nsdf[maxLag + 4] {}, grid[gridN] {};

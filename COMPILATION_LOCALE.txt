@@ -1,4 +1,4 @@
-FreakOut v1.6.0 (NINE HANDS | DSP) - compilation locale
+FreakOut v1.6.1 (NINE HANDS | DSP) - compilation locale
 ========================================================
 
 Windows
