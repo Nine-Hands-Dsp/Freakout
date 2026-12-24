@@ -1,5 +1,18 @@
 # FreakOut - historique des modifications
 
+## 1.6.1 (24 déc. 2026)
+
+Tirés, vibrato, tige
+- Le suivi anticipe le mouvement de la main : le larsen reste collé à la note pendant le geste au lieu d'arriver en retard. Écart de justesse réduit de moitié environ sur un vibrato large (17 à 9 cents) et sur un tiré avec vibrato au sommet (11 à 6,5 cents).
+- Tige de vibrato : 250 cents à 7 Hz suivis 83 % du temps (55 % avant) ; un plongeon d'une octave ne relance plus le larsen.
+- Un tiré ou un coup de tige n'est plus pris pour un changement de note.
+
+Trémolo au médiator
+- Rejouer la même note pendant son sustain ne remet plus le larsen à zéro : il reste à son niveau, à 8, 11 ou 14 coups par seconde.
+- Trémolo dès l'attaque : le larsen monte sans attendre une note tenue.
+- À chaque coup de médiator, le larsen rejoint la corde en douceur au lieu de sauter.
+- Cordes étouffées jouées vite (palm mute) : le larsen repart de bas à chaque coup.
+
 ## 1.6.0 (24 déc. 2026)
 
 Suivi de note

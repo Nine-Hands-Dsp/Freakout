@@ -18,7 +18,7 @@ from reportlab.pdfbase.ttfonts import TTFont
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SHOTS = sys.argv[1]
 OUT = sys.argv[2]
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 TMP = os.path.dirname(os.path.abspath(OUT))
 FONTS = os.path.join(ROOT, "assets", "fonts")
 
@@ -178,7 +178,7 @@ T["fr"] = dict(
  lang="FRANÇAIS", sub="Larsen naturel",
  intro_t="1. Présentation",
  intro=["<b>FreakOut</b> est un plugin VST3 NINE HANDS | DSP qui crée un larsen de guitare naturel à n'importe quel volume, en son clair ou saturé, au casque ou avec un simulateur d'ampli à faible volume. Il reprend le fonctionnement de la <b>DigiTech FreqOut</b> (Natural Feedback Creator) : mêmes commandes, mêmes sept types de larsen, même échelle de LED, mêmes inverseurs MOMENTARY et DRY.",
-        "Comme la pédale, FreakOut suit la note jouée, choisit l'harmonique de cette note qui va larsener, puis la fait « fleurir » : le larsen part inaudible, grossit de façon exponentielle tant que la note tient, puis sature en douceur. Il suit le vibrato, les tirés et le legato, retombe quand on étouffe les cordes et se reconstruit à chaque nouvelle note ; un bruit de main ou de frette ne le coupe pas. Sur un accord ou un power chord, c'est la fondamentale qui larsène.",
+        "Comme la pédale, FreakOut suit la note jouée, choisit l'harmonique de cette note qui va larsener, puis la fait « fleurir » : le larsen part inaudible, grossit de façon exponentielle tant que la note tient, puis sature en douceur. Il suit les tirés, le vibrato, la tige de vibrato et le legato, retombe quand on étouffe les cordes et se reconstruit à chaque nouvelle note. Un trémolo au médiator sur la note tenue ne le coupe pas, un bruit de main ou de frette non plus. Sur un accord ou un power chord, c'est la fondamentale qui larsène.",
         "La pédale est entièrement numérique et aucun schéma n'existe : FreakOut a été construit d'après le manuel d'origine, les tests (Sound On Sound, MusicRadar, Tape Op, Guitar Interactive) et le comportement documenté de chaque commande."],
  inst_t="2. Installation",
  inst=[("Windows", "Copiez <b>FreakOut.vst3</b> dans <b>C:\\Program Files\\Common Files\\VST3</b>. Dans Reaper : Options &gt; Preferences &gt; Plug-ins &gt; VST &gt; <i>Re-scan</i>. Le plugin apparaît sous le nom <b>FreakOut (Nine Hands DSP)</b>."),

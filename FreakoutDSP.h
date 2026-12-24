@@ -215,26 +215,35 @@ struct Voice
         relGain = 1.0f; integ = 0.0f;
         wNom = wTarget = twoPi * lockHz / fs;
         glideCoef = 1.0f - std::exp (-1.0f / (0.022f * fs));
-        // largeur du filtre : large sur une note seule (vibrato et tires suivis sans retard), etroite dans un accord (partiels voisins)
-        const float spacing = lockHz / (float) std::max (1, h);
-        bandQ = std::clamp (lockHz / (chord ? 7.0f : std::clamp (0.24f * spacing, 9.0f, 45.0f)), 1.6f, 40.0f);
-        pllW = twoPi * (chord ? 10.0f : 20.0f) / fs;
+        spacing = lockHz / (float) std::max (1, h); inChord = chord;
+        follow (1.0f);
         bp.reset(); hil.reset(); bp.set (fs, lockHz, bandQ);
         psi = Hilbert::phaseI (wNom);
         mag = 0.0f; ctrl = 0;
-        theta = 0.0f; phi = 0.0f; primed = false;
+        theta = 0.0f; phi = 0.0f; primed = false; slip = 0.0f; slipCoef = std::exp (-1.0f / (0.060f * fs));
         fadeIn = 0.0f; age = 0;
         fadeStep = 1.0f / (0.025f * fs);         // entree en fondu (25 ms) : jamais de clic, meme quand la voix part fort
         flutter.init (fs, 2.6f, seed * 7u + 3u);
         drift.init (fs, 0.7f, seed * 13u + 11u);
     }
-    void retune (float hz, bool glide = false)      // suivi du capteur de hauteur (tires, glissandos, legato)
+    // suivi du capteur de hauteur : tires, vibrato, tige (3 ms) ou legato (22 ms) ; le reste (inharmonicite) est tenu par la PLL
+    void retune (float hz, bool glide = false)
     {
         lockHz = hz;
         wTarget = twoPi * hz / fs;
-        if (! glide) { wNom = wTarget; integ *= 0.5f; }
-        else         integ = 0.0f;                   // legato : glissement continu de la phase (aucun clic)
+        glideCoef = 1.0f - std::exp (-1.0f / ((glide ? 0.022f : 0.003f) * fs));
+        if (glide) integ = 0.0f;
     }
+    // note droite : filtre etroit, larsen pur et stable ; main qui bouge : filtre et PLL larges, aucun retard ; accord : partiels voisins ecartes
+    void follow (float motion)
+    {
+        // corde grave : le filtre, forcement etroit, est en retard sur la main -> le capteur de hauteur mene, la PLL ne fait que confirmer
+        lock = 1.0f - motion * std::clamp (1.25f - 0.0045f * spacing, 0.0f, 0.92f);
+        const float width = inChord ? 7.0f : std::clamp ((0.20f + 0.20f * motion) * spacing, 8.0f, 30.0f + 60.0f * motion);
+        bandQ = std::clamp (lockHz / width, 1.6f, 45.0f);
+        pllW = twoPi * (inChord ? 10.0f : 12.0f + 16.0f * motion) / fs;
+    }
+    void repick() { slip = 1.0f; }                   // corde rejouee : sa phase saute, le larsen la rejoint en douceur
     void startRelease (float seconds)
     {
         if (stage == idle) return;
@@ -276,15 +285,19 @@ struct Voice
         ++age;
         if (! primed && conf > 0.4f && fadeIn <= 0.0f) { theta = thetaB; phi = theta * ratio; primed = true; }
 
-        // PLL du 2e ordre (bande 20 Hz, 10 Hz dans un accord) ; en roue libre quand le partiel disparait
+        // PLL du 2e ordre (bande 12 a 28 Hz selon le mouvement, 10 Hz dans un accord) ; en roue libre quand le partiel disparait
         const float e = wrapPi (thetaB - theta);
-        const float kp = 1.6f * pllW, ki = pllW * pllW;
-        integ += ki * e * conf;
-        const float lim = wNom * 0.06f;
+        const float kp = 1.6f * pllW * lock, ki = 0.35f * pllW * pllW * lock * lock;
+        slip *= slipCoef;
+        const float pull = wNom * 0.020f * (1.0f - 0.88f * slip);     // jamais de miaulement quand la phase de la corde saute
+        const float want = kp * e * conf, prop = std::clamp (want, -pull, pull);
+        // l'integrale ne tient que l'ecart fixe (inharmonicite, accord) ; gelee quand la correction sature
+        if (std::abs (want) <= pull) integ += ki * e * conf * (1.0f - slip);
+        const float lim = wNom * (inChord ? 0.025f : 0.010f);
         integ = std::clamp (integ, -lim, lim);
         // micro-derive tres faible quand on est en roue libre (un vrai larsen n'est jamais fige)
         const float wander = (1.0f - conf) * wNom * 0.0012f * drift.next();
-        const float w = wNom + integ + kp * e * conf + wander;
+        const float w = wNom + integ + prop + wander;
         theta = wrapPi (theta + w);
         phi = wrapPi (phi + w * ratio);
 
@@ -325,7 +338,8 @@ struct Voice
         if (stage == idle) return -60.0f;
         return linToDb (std::max (out * relGain, 1.0e-6f));
     }
-    float pllW = 0.0016f;
+    float spacing = 100.0f, lock = 1.0f; bool inChord = false;
+    float pllW = 0.0016f, slip = 0.0f, slipCoef = 0.9995f;
     float amp = 0.0f;             // amplitude de sortie en cours (limiteur commun)
     float rateMul = 1.0f;         // vitesse propre a cette voix (reprise apres un changement d'harmonique)
     bool primed = false;
@@ -447,8 +461,8 @@ private:
     {
         switch (ev)
         {
-            case NoteTracker::attack:                                // coup de mediator : le larsen en cours s'efface en attendant la hauteur
-                duckTarget = 0.12f; peakHold = envFast; peakAge = 0.0f; break;
+            case NoteTracker::attack:                                // coup de mediator : la hauteur decidera (nouvelle note, ou meme note rejouee)
+                peakHold = envFast; peakAge = 0.0f; break;
             case NoteTracker::resumed:                               // bruit de main : rien n'a change
                 duckTarget = 1.0f; break;
             case NoteTracker::noPitch:
@@ -457,6 +471,7 @@ private:
                 for (auto& v : voices) v.startRelease (0.05f);
                 break;
             case NoteTracker::noteOn:
+                if (engaged && tracker.sameNote && noteAlive && main >= 0 && voices[main].stage == Voice::bloom && p.type == lastType) { repick(); break; }
                 noteF0 = tracker.f0; noteAlive = true; noteAge = 0.0f;
                 notePeak = std::max (peakAge < 0.3f ? peakHold : 0.0f, envFast);
                 newNoteRandomness();
@@ -471,6 +486,29 @@ private:
                 break;
             default: break;
         }
+    }
+
+    // meme note rejouee (tremolo au mediator, croches sur une corde qui sonne) : la boucle guitare / ampli n'est pas rompue, le larsen
+    // continue de monter ou de tenir. Si la corde s'eteignait avant le coup (palm mute), il recule d'autant et ne s'installe pas
+    void repick()
+    {
+        auto& v = voices[main];
+        const float since = std::min (0.09f, tracker.secondsSinceOnset()) + 0.010f;
+        const float drop = linToDb ((rmsPast (since + 0.045f) + 1.0e-7f) / (rmsPast (since) + 1.0e-7f)) * (0.08f / 0.045f);      // vitesse de chute juste avant le coup, en dB par 80 ms
+        const float back = std::clamp (8.0f * (drop - 6.0f), 0.0f, 46.0f);                                                   // corde etouffee (palm mute) : le larsen repart de bas
+        v.levelDb = std::max (-40.0f, v.levelDb - back);
+        v.repick();
+        notePeak = 0.5f * (notePeak + std::max (peakAge < 0.3f ? peakHold : 0.0f, envFast));
+        duckTarget = 1.0f;
+        if (noteAge > 0.6f) newNoteRandomness();                      // NAT : apres un long sustain, une autre harmonique peut prendre le dessus
+        noteAge = 0.0f;
+        noteF0 = tracker.f0;
+    }
+
+    float rmsPast (float sec) const
+    {
+        const int k = std::clamp ((int) std::round (sec * fs / 32.0f), 1, histLen - 1);
+        return rmsHist[(histPos - 1 - k + histLen * 4) % histLen];
     }
 
     // changement de note sans attaque (legato, hammer-on) : le larsen glisse et se reforme en partie
@@ -610,18 +648,13 @@ private:
         rmsNow = std::sqrt (esum / (32.0f * (float) rmsLen));
         rmsHist[histPos] = rmsNow;
         histPos = (histPos + 1) % histLen;
-        auto rmsPast = [this] (float sec)
-        {
-            const int k = std::clamp ((int) std::round (sec * fs / 32.0f), 1, histLen - 1);
-            return rmsHist[(histPos - 1 - k + histLen * 4) % histLen];
-        };
-
         peakAge += dt;
+        if (tracker.isPending() && tracker.secondsSinceOnset() > 0.050f) duckTarget = 0.25f;     // hauteur toujours inconnue : le larsen s'efface
         if (tracker.isPending()) { if (peakAge < 0.09f) peakHold = std::max (peakHold, envFast); }
         if (noteAlive)
         {
             noteAge += dt;
-            if (noteAge < 0.06f) notePeak = std::max (notePeak, envFast);
+            if (noteAge < 0.06f) notePeak = std::max (notePeak, std::min (envFast, 1.5f * notePeak));
             // corde etouffee : chute rapide du RMS (> 18 dB en 80 ms) ; un declin naturel est bien plus lent
             const float prev = rmsPast (0.08f);
             const bool muted = noteAge > 0.05f && prev > gateAmp * 0.7f && rmsNow < prev * 0.125f;
@@ -656,11 +689,12 @@ private:
             auto& v = voices[main];
             if (noteAlive && ! tracker.isPending() && noteF0 > 0.0f)
             {
-                const float want = noteF0 * (float) std::max (1, v.harmonic);
+                const float want = tracker.fNow * (float) std::max (1, v.harmonic);
                 if (std::abs (want / v.lockHz - 1.0f) > 0.0004f) v.retune (want);
-                const float shown = shownHz.load (std::memory_order_relaxed), nowHz = want * v.ratio;
+                const float shown = shownHz.load (std::memory_order_relaxed), nowHz = noteF0 * (float) std::max (1, v.harmonic) * v.ratio;
                 if (shown <= 0.0f || std::abs (nowHz / shown - 1.0f) > 0.03f) shownHz.store (nowHz, std::memory_order_relaxed);   // tire : la note affichee suit
             }
+            v.follow (tracker.motion);
             v.rateDb = rate >= 0.0f ? rate * v.rateMul : rate;
         }
 
