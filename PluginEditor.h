@@ -202,6 +202,8 @@ private:
     float lastValues[8];
     int lastPresetCounter = 0, lastMidiCount = 0, midiFlash = 0;
     int hoverZone = 0, drawnHover = -1;
+    bool drawnFlash = false;
+    double fbShownUntil = 0.0;              // derniere hauteur de larsen affichee encore un instant
 
     // MIDI Learn : message dans l'afficheur (attente, puis « <Commande> = CC n » 2 s)
     juce::String learnLine;

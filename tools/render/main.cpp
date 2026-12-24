@@ -54,7 +54,7 @@ int main (int argc, char** argv)
         proc.setParamValue ("active", active ? 1.f : 0.f);
         pump (20);
         if (hz > 0) play (hz, seconds);
-        if (touch != nullptr) proc.setParamValue (touch, proc.raw (touch) + 1.3f);
+        if (touch != nullptr) proc.setParamValue (touch, String (touch) == "proximity" ? 0.6f : proc.raw (touch) + 1.3f);
         pump (14);
         auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 2.0f);
         File f (out + "/" + name + ".png"); f.deleteFile();
@@ -65,6 +65,7 @@ int main (int argc, char** argv)
     shot ("freakout_bloom",    1, true,  164.8f, 0.30f, FreakoutAudioProcessorEditor::refH);
     shot ("freakout_full",     3, true,  110.0f, 1.6f, FreakoutAudioProcessorEditor::refH);
     shot ("freakout_status",   0, true,  0.0f,   0.0f, FreakoutAudioProcessorEditor::refH, "gain");
+    shot ("freakout_proximity", 0, true,  0.0f,  0.0f, FreakoutAudioProcessorEditor::refH, "proximity");
     shot ("freakout_bypass",   10, false, 0.0f,  0.0f, FreakoutAudioProcessorEditor::refH);
     // appui maintenu sur le footswitch (MOMENTARY ON)
     {
@@ -93,6 +94,28 @@ int main (int argc, char** argv)
         };
         const float a = sendCC (2), c = sendCC (116), mid = sendCC (59);
         std::printf ("pedale 2..116 -> gain %.2f / %.2f, mi-course %.2f\n", a, c, mid);
+    }
+    // v1.6 : commandes MIDI a l'echantillon pres, pedale de distance, MOMENTARY + DRY OFF
+    {
+        FreakoutAudioProcessor p2; p2.prepareToPlay (48000.0, 512);
+        Pluck s; s.start (48000.0f, 164.8f);
+        auto block = [&] (int cc, int v, int at) { AudioBuffer<float> b (2, 512); MidiBuffer m; if (cc >= 0) m.addEvent (MidiMessage::controllerEvent (1, cc, v), at);
+            for (int i = 0; i < 512; ++i) { const float x = s.tick(); b.setSample (0, i, x); b.setSample (1, i, x); } p2.processBlock (b, m); return b; };
+        p2.ccMap[5].store (30); p2.ccMap[6].store (31);
+        p2.setParamValue ("active", 0.0f); p2.setParamValue ("momentary", 1.0f); p2.setParamValue ("dry", 0.0f); p2.setParamValue ("onset", 1.0f); p2.setParamValue ("type", 1.0f);
+        float idle = 0; for (int i = 0; i < 40; ++i) idle = block (-1, 0, 0).getMagnitude (0, 512);
+        std::printf ("MOMENTARY + DRY OFF, pedale relachee : sortie %.6f (attendu 0)\n", idle);
+        block (30, 127, 300);
+        float on = 0; for (int i = 0; i < 60; ++i) on = block (-1, 0, 0).getMagnitude (0, 512);     // aucun passage par le thread de messages
+        std::printf ("footswitch MIDI sans thread de messages : larsen %.3f (attendu > 0,05)\n", on);
+        block (31, 127, 0); block (31, 0, 10);
+        float far = 0; for (int i = 0; i < 90; ++i) far = block (-1, 0, 0).getMagnitude (0, 512);
+        block (31, 127, 10); float near = 0; for (int i = 0; i < 60; ++i) near = block (-1, 0, 0).getMagnitude (0, 512);
+        std::printf ("distance : loin %.5f, de retour pres de l'ampli %.3f\n", far, near);
+        block (30, 0, 0); float off = 0; for (int i = 0; i < 30; ++i) off = block (-1, 0, 0).getMagnitude (0, 512);
+        std::printf ("relachement : %.6f\n", off);
+        MemoryBlock mb; p2.proxInvert = true; p2.getStateInformation (mb); FreakoutAudioProcessor p3; p3.setStateInformation (mb.getData(), (int) mb.getSize());
+        std::printf ("etat relu : CC distance %d, inversion %d\n", p3.ccMap[6].load(), (int) p3.proxInvert.load());
     }
     ed.reset();
     return 0;
