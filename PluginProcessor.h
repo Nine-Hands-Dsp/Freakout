@@ -6,6 +6,7 @@
 #include <atomic>
 #include "FreakoutDSP.h"
 #include "NineHandsPresets.h"
+#include "NineHandsSize.h"
 
 //==============================================================================
 // FREAKOUT (NINE HANDS | DSP) - generateur de larsen naturel.
@@ -78,7 +79,7 @@ public:
     static juce::StringArray sensNames()  { return { "Low", "Normal", "High" }; }
 
     // ---- informations pour la fenetre ----
-    std::atomic<int> uiSizeIdx { -1 };   // taille de fenetre choisie au menu de cette instance (-1 = taille par defaut)
+    NineHandsSize::OwnSize ownSize;          // taille choisie pour cette fenêtre, enregistrée avec le projet
     std::atomic<int>   currentPreset { 0 };
     std::atomic<int>   presetCounter { 0 };
     NineHandsPresets::Library presets { JucePlugin_Name, [this] (juce::XmlElement& x) { writePreset (x); }, [this] (const juce::XmlElement& x) { readPreset (x); },
