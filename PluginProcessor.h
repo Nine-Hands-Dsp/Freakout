@@ -5,6 +5,7 @@
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <atomic>
 #include "FreakoutDSP.h"
+#include "NineHandsPresets.h"
 
 //==============================================================================
 // FREAKOUT (NINE HANDS | DSP) - generateur de larsen naturel.
@@ -51,10 +52,8 @@ public:
     void changeProgramName (int, const juce::String&) override {}
     void applyFactoryPreset (int index);
 
-    bool saveUserPreset (int slot);
-    bool loadUserPreset (int slot);
-    bool hasUserPreset (int slot) const;
-    static juce::File getUserPresetFile();
+    void writePreset (juce::XmlElement&) const;        // presets du dossier choisi (NineHandsPresets.h)
+    void readPreset (const juce::XmlElement&);
 
     void getStateInformation (juce::MemoryBlock&) override;
     void setStateInformation (const void*, int) override;
@@ -79,9 +78,11 @@ public:
     static juce::StringArray sensNames()  { return { "Low", "Normal", "High" }; }
 
     // ---- informations pour la fenetre ----
-    std::atomic<int> uiSizeIdx { -1 };   // taille de fenetre choisie au menu pour ce projet (-1 = taille par defaut)
+    std::atomic<int> uiSizeIdx { -1 };   // taille de fenetre choisie au menu de cette instance (-1 = taille par defaut)
     std::atomic<int>   currentPreset { 0 };
     std::atomic<int>   presetCounter { 0 };
+    NineHandsPresets::Library presets { JucePlugin_Name, [this] (juce::XmlElement& x) { writePreset (x); }, [this] (const juce::XmlElement& x) { readPreset (x); },
+                                        [this] { currentPreset = NineHandsPresets::userIndex; ++presetCounter; }, [] (NineHandsPresets::Library& l) { l.importSlots (l.appData().getChildFile ("FreakOut").getChildFile ("UserPresets.xml")); } };
     std::atomic<int>   lastMidiCC { -1 }, midiCounter { 0 };
     std::atomic<float> meter { 0.0f };          // progression du larsen (echelle de LED)
     std::atomic<float> fbHz { 0.0f };           // frequence du larsen en cours

@@ -160,6 +160,7 @@ private:
     void handleMidiMenu (int r);
     void showPresetMenu();
     void stepPreset (int delta);
+    void say (const juce::String&);                         // message bref a la place du nom du preset
     void rebuildCaches (float scale = 0.0f);
     float physicalScale() const;
     juce::Rectangle<int> scaled (juce::Rectangle<float> r) const;
@@ -175,6 +176,8 @@ private:
     FreakoutAudioProcessor& proc;
     FreakoutLookAndFeel lnf;
     NineHandsWindow::HostLock hostLock;    // fenetre du DAW : jamais sous 60 %, jamais au-dela de 150 %
+    NineHandsWindow::SizeKeeper sizeKeeper;
+    NineHandsPresets::Menus userPresets { proc.presets, *this, [this] (const juce::String& s) { say (s); } };
 
     juce::Image background, bgScaled, glowStrip, glowScaled[5], ledOn, ledOnS;
     int cacheW = 0, cacheH = 0;

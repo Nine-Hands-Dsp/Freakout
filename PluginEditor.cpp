@@ -1,7 +1,6 @@
 #include "PluginEditor.h"
 #include "BinaryData.h"
 #include "Layout.h"
-#include "WigaWindowSize.h"
 
 using namespace juce;
 
@@ -338,6 +337,7 @@ FreakoutAudioProcessorEditor::FreakoutAudioProcessorEditor (FreakoutAudioProcess
 
     for (int i = 0; i < numValueIds; ++i) lastValues[i] = proc.raw (valueIds[i]);
     lastPresetCounter = proc.presetCounter.load();
+    lastPreset = buildPresetLine();
     lastMidiCount = proc.midiCounter.load();
     ledLevel = proc.raw ("active") > 0.5f ? 1.0f : 0.0f;
 
@@ -386,6 +386,14 @@ float FreakoutAudioProcessorEditor::physicalScale() const
 }
 
 void FreakoutAudioProcessorEditor::showStatus() { statusUntil = Time::getMillisecondCounterHiRes() + 2500.0; }
+
+// message bref a la place du nom du preset
+void FreakoutAudioProcessorEditor::say (const String& text)
+{
+    learnLine = text;
+    learnLineUntil = statusUntil = Time::getMillisecondCounterHiRes() + 1800.0;
+    lastPresetCounter = proc.presetCounter.load();
+}
 
 //==============================================================================
 // caches d'affichage : fond et calques lumineux a la taille de la fenetre (reconstruits par le timer seulement)
@@ -500,12 +508,8 @@ String FreakoutAudioProcessorEditor::buildInfoLine() const
 
 String FreakoutAudioProcessorEditor::buildPresetLine() const
 {
-    const int cp = proc.currentPreset.load();
-    String s;
-    if (cp >= 0 && cp < FreakoutAudioProcessor::getNumFactoryPresets())
-        s << "P" << (cp + 1) << "  " << FreakoutAudioProcessor::getFactoryPreset (cp).name;
-    else if (cp > 100) s << "User " << (cp - 100);
-    else               s << "Edited";
+    String s = proc.presets.line (proc.currentPreset.load(), FreakoutAudioProcessor::getNumFactoryPresets(),
+                                  [] (int i) { return "P" + String (i + 1) + "  " + FreakoutAudioProcessor::getFactoryPreset (i).name; });
     return s;
 }
 
@@ -521,6 +525,7 @@ void FreakoutAudioProcessorEditor::timerCallback()
         if (pc != glowPc) setGlowPercent (pc);
     }
     hostLock.track (*this);
+    sizeKeeper.tick (*this, getHeight(), [this] { return sizeHeight (NineHandsWindow::openIndex (JucePlugin_Name, proc.uiSizeIdx.load(), numSizes)); }, [this] (int h) { setScaledHeight (h); });
 
     if (resizeSettle > 0 && --resizeSettle == 0) rebuildCaches();
     else if (resizeSettle == 0 && now - lastScaleCheckMs > 250.0)
@@ -550,8 +555,12 @@ void FreakoutAudioProcessorEditor::timerCallback()
         if (std::abs (v - lastValues[i]) > 1.0e-4f) { lastValues[i] = v; changed = i; ++numChanged; }
     }
     const int pcount = proc.presetCounter.load();
-    if (pcount != lastPresetCounter) { lastPresetCounter = pcount; numChanged = 0; }
-    if (numChanged == 1 && changed != 5) { lastChanged = changed; showStatus(); learnLineUntil = 0.0; }
+    if (pcount != lastPresetCounter) { lastPresetCounter = pcount; numChanged = 0; statusUntil = learnLineUntil = 0.0; }       // preset charge : son nom tout de suite
+    if (numChanged == 1 && changed != 5)
+    {
+        lastChanged = changed; showStatus(); learnLineUntil = 0.0;
+        if (changed < 5) proc.currentPreset = NineHandsPresets::editedIndex;       // reglage du preset : son nom reste affiche, suivi de « * »
+    }
     if (range.dragging >= 0) { lastChanged = range.dragging; showStatus(); learnLineUntil = 0.0; }
     // MIDI Learn : attente puis confirmation 2 s dans l'afficheur
     const int lt = proc.learnTarget.load();
@@ -564,7 +573,7 @@ void FreakoutAudioProcessorEditor::timerCallback()
     }
     else if (lt >= 0)
     {
-        learnLine = "MIDI LEARN: move a control for " + String (FreakoutAudioProcessor::learnDef (lt).name);
+        learnLine = String (CharPointer_UTF8 ("MIDI LEARN  \xc2\xb7  ")) + String (FreakoutAudioProcessor::learnDef (lt).name);
         learnLineUntil = now + 200.0;
         statusUntil = jmax (statusUntil, now + 200.0);
     }
@@ -572,7 +581,6 @@ void FreakoutAudioProcessorEditor::timerCallback()
     if (mc != lastMidiCount) { lastMidiCount = mc; midiFlash = 8; }
     if (midiFlash > 0) --midiFlash;
 
-    statusAlpha = now < statusUntil ? 1.0f : 0.0f;          // anti-scintillement : jamais deux textes superposes, aucun fondu croise
     if (proc.meter.load() >= 0.03f) fbShownUntil = now + 700.0;
 
     // echelle de LED : LED centrale = effet actif, puis paires de l'interieur vers l'exterieur selon la montee du larsen
@@ -601,6 +609,7 @@ void FreakoutAudioProcessorEditor::timerCallback()
 
     // (le message de learn reste pendant le fondu de sortie)
     const auto l1 = (learnLineUntil > 0.0 && now < learnLineUntil + 800.0 ? learnLine : buildStatusLine()), info = buildInfoLine(), pl = buildPresetLine();
+    statusAlpha = now < statusUntil && l1.isNotEmpty() ? 1.0f : 0.0f;       // jamais deux textes superposes, aucun fondu, jamais d'ecran vide
     const bool textChanged = l1 != lastLine1 || info != lastInfo;
     lastLine1 = l1; lastInfo = info;
     if (std::abs (statusAlpha - drawnStatus) > 0.003f || textChanged)
@@ -733,8 +742,7 @@ void FreakoutAudioProcessorEditor::drawLeds (Graphics& g)
 
 void FreakoutAudioProcessorEditor::drawDisplay (Graphics& g)
 {
-    // ligne du haut : reglage qui vient de bouger (fondu), sinon ce qui larsene en ce moment ; ambre sur verre fume
-    const float a = statusAlpha;
+    // ligne du haut : reglage qui vient de bouger, sinon ce qui larsene en ce moment ; ambre sur verre fume
     const auto sr = statusRect.toNearestInt();
     auto glowText = [&] (const String& t, Font f, float alpha)
     {
@@ -746,8 +754,8 @@ void FreakoutAudioProcessorEditor::drawDisplay (Graphics& g)
         g.drawFittedText (t, sr, Justification::centred, 1, 0.8f);
     };
     const Font big (FontOptions (labelFace).withHeight (25.0f));
-    if (a < 0.999f) glowText (lastInfo, big.withExtraKerningFactor (0.04f), 0.95f * (1.0f - a));
-    if (a > 0.0f)   glowText (lastLine1, (lastLine1.length() > 24 ? big.withHeight (18.0f) : big).withExtraKerningFactor (0.04f), a);
+    if (statusAlpha > 0.0f) glowText (lastLine1, (lastLine1.length() > 24 ? big.withHeight (18.0f) : big).withExtraKerningFactor (0.04f), 1.0f);
+    else                    glowText (lastInfo, big.withExtraKerningFactor (0.04f), 0.95f);
 
     // barre de presets : cadre fin, fleches et nom
     const auto r = presetRect;
@@ -847,37 +855,25 @@ void FreakoutAudioProcessorEditor::mouseDown (const MouseEvent& e)
 
 void FreakoutAudioProcessorEditor::stepPreset (int delta)
 {
-    const int n = FreakoutAudioProcessor::getNumFactoryPresets();
-    int cp = proc.currentPreset.load();
-    if (cp < 0 || cp >= n) cp = delta > 0 ? -1 : 0;
-    proc.applyFactoryPreset ((cp + delta + n) % n);
+    userPresets.step (delta, proc.currentPreset.load(), FreakoutAudioProcessor::getNumFactoryPresets(), [this] (int i) { proc.applyFactoryPreset (i); });
 }
 
 void FreakoutAudioProcessorEditor::showPresetMenu()
 {
     PopupMenu m;
-    m.addSectionHeader ("Factory presets");
-    for (int i = 0; i < FreakoutAudioProcessor::getNumFactoryPresets(); ++i)
-        m.addItem (100 + i, String (i + 1) + ". " + FreakoutAudioProcessor::getFactoryPreset (i).name, true, proc.currentPreset.load() == i);
-    m.addSeparator();
-    PopupMenu load, save;
-    for (int slot = 1; slot <= 9; ++slot)
-    {
-        const bool exists = proc.hasUserPreset (slot);
-        load.addItem (200 + slot, "User " + String (slot) + (exists ? "" : "  (empty)"), exists, proc.currentPreset.load() == 100 + slot);
-        save.addItem (300 + slot, "User " + String (slot) + (exists ? "  (overwrite)" : ""));
-    }
-    m.addSubMenu ("Load user preset", load);
-    m.addSubMenu ("Save user preset", save);
     m.setLookAndFeel (&lnf);
-    m.showMenuAsync (PopupMenu::Options().withTargetScreenArea (localAreaToGlobal (scaled (presetRect))),
+    NineHandsMenu::addHeader (m, lnf.f, NineHandsMenu::icoPreset, lcd, "Presets", buildPresetLine());
+    m.addSectionHeader ("Factory Presets");
+    for (int i = 0; i < FreakoutAudioProcessor::getNumFactoryPresets(); ++i)
+        NineHandsMenu::addItem (m, 100 + i, String (i + 1) + ". " + FreakoutAudioProcessor::getFactoryPreset (i).name, NineHandsMenu::icoDot, true, proc.currentPreset.load() == i);
+    m.addSeparator();
+    userPresets.add (m, proc.currentPreset.load());
+    m.showMenuAsync (NineHandsWindow::centredOn (m, lnf, localAreaToGlobal (scaled (presetRect))),
         [safe = Component::SafePointer<FreakoutAudioProcessorEditor> (this)] (int r)
         {
-            if (safe == nullptr || r == 0) return;
+            if (safe == nullptr || r == 0 || safe->userPresets.handle (r)) return;
             auto& pr = safe->proc;
             if      (r >= 100 && r < 200) pr.applyFactoryPreset (r - 100);
-            else if (r > 200 && r < 300)  pr.loadUserPreset (r - 200);
-            else if (r > 300 && r < 400)  pr.saveUserPreset (r - 300);
         });
 }
 
@@ -905,7 +901,7 @@ PopupMenu FreakoutAudioProcessorEditor::buildContextMenu (int learnIdx)
     auto ccText = [this] (int i)
     {
         const int cc = proc.ccMap[i].load();
-        return cc >= 0 ? "CC " + String (cc) : String ("not assigned");
+        return cc >= 0 ? "CC " + String (cc) : String ("Not Assigned");
     };
     const int lt = proc.learnTarget.load();
     if (learnIdx >= 0)
@@ -916,7 +912,7 @@ PopupMenu FreakoutAudioProcessorEditor::buildContextMenu (int learnIdx)
         addHeader (menu, lnf.f, (learnIdx < 2 ? icoKnob : (learnIdx < 5 ? icoSwitch : icoPedal)), lcd, name, "MIDI: " + ccText (learnIdx));
         menu.addItem (1000 + learnIdx, "MIDI Learn: " + name, true, lt == learnIdx);
         menu.addItem (1100 + learnIdx, "Clear MIDI: " + name, proc.ccMap[learnIdx].load() >= 0);
-        menu.addItem (1200, "Cancel MIDI learn", lt >= 0);
+        menu.addItem (1200, "Cancel MIDI Learn", lt >= 0);
         return menu;
     }
 
@@ -925,30 +921,22 @@ PopupMenu FreakoutAudioProcessorEditor::buildContextMenu (int learnIdx)
     PopupMenu factory;
     for (int i = 0; i < FreakoutAudioProcessor::getNumFactoryPresets(); ++i)
         NineHandsMenu::addItem (factory, 100 + i, String (i + 1) + ". " + FreakoutAudioProcessor::getFactoryPreset (i).name, NineHandsMenu::icoDot, true, proc.currentPreset.load() == i);
-    menu.addSubMenu ("Factory presets", factory);
-    PopupMenu load, save;
-    for (int slot = 1; slot <= 9; ++slot)
-    {{
-        const bool exists = proc.hasUserPreset (slot);
-        load.addItem (200 + slot, "User " + String (slot) + (exists ? "" : "  (empty)"), exists, proc.currentPreset.load() == 100 + slot);
-        save.addItem (300 + slot, "User " + String (slot) + (exists ? "  (overwrite)" : ""));
-    }}
-    menu.addSubMenu ("Load user preset", load);
-    menu.addSubMenu ("Save user preset", save);
+    menu.addSubMenu ("Factory Presets", factory);
+    userPresets.add (menu, proc.currentPreset.load());
     menu.addSeparator();
     PopupMenu sens;
     const int sNow = jlimit (0, 2, roundToInt (proc.raw ("sensitivity")));
     const char* sensNames[3] = { "Low", "Normal (default)", "High" };
-    sens.addSectionHeader ("Trigger sensitivity");
+    sens.addSectionHeader ("Trigger Sensitivity");
     for (int i = 0; i < 3; ++i) sens.addItem (50 + i, sensNames[i], true, sNow == i);
     // distance guitare / ampli : pedale d'expression (MIDI Learn) ou valeur fixe
     sens.addSeparator();
-    sens.addSectionHeader ("Amp proximity");
+    sens.addSectionHeader ("Amp Proximity");
     const float prox = proc.raw ("proximity");
     const char* proxNames[4] = { "100 %  close to the amp (default)", "75 %", "50 %", "25 %  too far, feedback dies" };
     for (int i = 0; i < 4; ++i) sens.addItem (62 + i, proxNames[i], true, std::abs (prox - (1.0f - 0.25f * (float) i)) < 0.005f);
-    sens.addItem (1006, "MIDI Learn: Amp proximity (" + ccText (6) + ")", true, lt == 6);
-    sens.addItem (60, "Invert proximity pedal", true, proc.proxInvert.load());
+    sens.addItem (1006, "MIDI Learn: Amp Proximity (" + ccText (6) + ")", true, lt == 6);
+    sens.addItem (60, "Invert Proximity Pedal", true, proc.proxInvert.load());
     menu.addSubMenu ("Settings", sens);
     menu.addSeparator();
 
@@ -957,8 +945,8 @@ PopupMenu FreakoutAudioProcessorEditor::buildContextMenu (int learnIdx)
     for (int i = 0; i < FreakoutAudioProcessor::numLearn; ++i)
         NineHandsMenu::addItem (midi, 1000 + i, "Learn: " + String (FreakoutAudioProcessor::learnDef (i).name) + " (" + ccText (i) + ")", (i == 3 || i == 5) ? NineHandsMenu::icoSwitch : NineHandsMenu::icoMidi, true, lt == i);
     midi.addSeparator();
-    midi.addItem (1200, "Cancel MIDI learn", lt >= 0);
-    midi.addItem (1201, "Clear all MIDI assignments");
+    midi.addItem (1200, "Cancel MIDI Learn", lt >= 0);
+    midi.addItem (1201, "Clear All MIDI Assignments");
     midi.addSeparator();
     NineHandsWindow::addMidiFootswitchMode (midi, proc.raw ("midiFsMode") < 0.5f);
     menu.addSubMenu ("MIDI", midi);
@@ -966,8 +954,8 @@ PopupMenu FreakoutAudioProcessorEditor::buildContextMenu (int learnIdx)
 
     const char* names[numSizes] = { "60 %", "75 %", "100 %" };
     const int heights[numSizes] = { sizeHeight (0), sizeHeight (1), sizeHeight (2) };
-    menu.addSubMenu ("Plugin size", NineHandsWindow::sizeMenu (JucePlugin_Name, numSizes, names, heights, getHeight()));
-    menu.addSubMenu ("Glow intensity", NineHandsWindow::glowMenu (glowPc));
+    menu.addSubMenu ("Plugin Size", NineHandsWindow::sizeMenu (JucePlugin_Name, numSizes, names, heights, getHeight()));
+    menu.addSubMenu ("Glow Intensity", NineHandsWindow::glowMenu (glowPc));
     return menu;
 }
 
@@ -977,7 +965,7 @@ void FreakoutAudioProcessorEditor::showContextMenu (int learnIdx)
     menu.showMenuAsync (PopupMenu::Options().withMousePosition(),       // menu clic droit : toujours la ou l'on clique
         [safe = Component::SafePointer<FreakoutAudioProcessorEditor> (this)] (int r)
         {
-            if (safe == nullptr || r == 0) return;
+            if (safe == nullptr || r == 0 || safe->userPresets.handle (r)) return;
             auto& ed = *safe;
             auto& pr = ed.proc;
             int inst = pr.uiSizeIdx.load();
@@ -986,21 +974,16 @@ void FreakoutAudioProcessorEditor::showContextMenu (int learnIdx)
             if (const int pc = NineHandsWindow::handleGlow (r, JucePlugin_Name))
             {
                 ed.setGlowPercent (pc);
-                ed.learnLine = "Glow  " + String (pc) + " %";        // ligne d'etat, brievement
-                ed.learnLineUntil = Time::getMillisecondCounterHiRes() + 1500.0;
-                ed.statusUntil = jmax (ed.statusUntil, ed.learnLineUntil);
+                ed.say ("Glow  " + String (pc) + " %");
                 return;
             }
-            if (false) {}
-            else if (r == NineHandsWindow::idLatch)     pr.setParamValue ("midiFsMode", 0.0f);
+            if      (r == NineHandsWindow::idLatch)     pr.setParamValue ("midiFsMode", 0.0f);
             else if (r == NineHandsWindow::idMomentary) pr.setParamValue ("midiFsMode", 1.0f);
             else if (r == 60) { pr.proxInvert = ! pr.proxInvert.load(); pr.updateHostDisplay (AudioProcessorListener::ChangeDetails().withNonParameterStateChanged (true)); }
             else if (r >= 62 && r <= 65) pr.setParamValue ("proximity", 1.0f - 0.25f * (float) (r - 62));
             else if (r >= 50 && r <= 52) pr.setParamValue ("sensitivity", (float) (r - 50));
             else if (r >= 100 && r < 200) pr.applyFactoryPreset (r - 100);
-            else if (r > 200 && r < 300)  pr.loadUserPreset (r - 200);
-            else if (r > 300 && r < 400)  pr.saveUserPreset (r - 300);
-            else if (r >= 1000) { ed.handleMidiMenu (r); return; }
+            else if (r >= 1000) ed.handleMidiMenu (r);
             
         });
 }
